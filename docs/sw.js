@@ -1,9 +1,12 @@
-const CACHE = "gold-mobile-mechanic-v36-ai-estimate";
+const CACHE = "gold-mobile-mechanic-v38-shop-extras";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css",
+  "./brand.js",
   "./app.js",
+  "./shop-extras.js",
+  "./vendor/qrcode/qrcode.js",
   "./sync-auth.js",
   "./voice-config.js",
   "./voice.js",
@@ -23,7 +26,11 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      // Only this app's own old caches: a second shop's app on the same
+      // github.io origin keeps its offline copy.
+      .then((keys) => Promise.all(keys
+        .filter((key) => key !== CACHE && key.startsWith(CACHE.replace(/-v\d+.*$/, "-v")))
+        .map((key) => caches.delete(key))))
       .then(() => self.clients.claim())
   );
 });

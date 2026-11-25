@@ -485,8 +485,16 @@ A normal push to `main` publishes the app after GitHub finishes its Pages build.
 
 ## Reusing this for another service business
 
+The customer-facing invoice, estimate text, card-payment text, and the name on
+the Stripe charge all read one shop record. This deployment is Gold Mobile
+Mechanic: `docs/brand.js` on the phone, and `SHOP_NAME` in `wrangler.sync.jsonc`
+on the charge. Jay Smith's ready copy is
+`FGA-AIOS/clients/birdies-fleet-service/operations/invoice-brand.js`. It is not
+loaded here. Copying that file over `docs/brand.js` and setting `SHOP_NAME` is
+the rebrand. It does not create his ledger, PIN, or Stripe account.
+
 1. Copy the repository into a new isolated project.
-2. Change business name, vocabulary, palette, invoice copy, and job fields.
+2. Replace `docs/brand.js` and set `SHOP_NAME`. Leave the phone blank until that shop's number is confirmed.
 3. Update both the GitHub Pages files in `docs/` and the server-backed reference
    when the workflow itself changes.
 4. Publish `/docs` through a new GitHub Pages repository.

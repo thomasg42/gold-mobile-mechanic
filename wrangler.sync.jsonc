@@ -7,7 +7,8 @@
   "preview_urls": false,
   "vars": {
     // n8n fVzWG0PtQZq4hlhf emails Thomas each website/Ken booking.
-    "BOOKING_NOTIFY_URL": "https://tggai.app.n8n.cloud/webhook/gmm-booking-notify"
+    "BOOKING_NOTIFY_URL": "https://tggai.app.n8n.cloud/webhook/gmm-booking-notify",
+    "SHOP_NAME": "Gold Mobile Mechanic"
   },
   "observability": {
     "enabled": true

@@ -21,6 +21,65 @@
     archived: "Archived"
   };
 
+  const BRAND = (() => {
+    const source = window.SHOP_BRAND && typeof window.SHOP_BRAND === "object" ? window.SHOP_BRAND : {};
+    const text = (value, fallback) => {
+      const cleaned = String(value ?? "").trim();
+      return cleaned || fallback;
+    };
+    const hex = (value, fallback) => (/^#[0-9a-fA-F]{6}$/.test(String(value || "")) ? String(value) : fallback);
+    const prefix = text(source.idPrefix, "GMM").replace(/[^A-Za-z0-9]/g, "") || "GMM";
+    const filename = text(source.backupFilename, "gold-mobile-mechanic-backup").replace(/[^a-z0-9-]/gi, "");
+    return {
+      name: text(source.name, "Gold Mobile Mechanic"),
+      shortName: text(source.shortName, "Gold Mobile"),
+      monogram: text(source.monogram, "G").slice(0, 2),
+      deskLabel: text(source.deskLabel, "Mechanic field desk"),
+      laborLine: text(source.laborLine, "Mobile mechanic labor"),
+      phoneDisplay: String(source.phoneDisplay || "").trim(),
+      phoneTel: /^\+[0-9]{10,15}$/.test(String(source.phoneTel || "")) ? String(source.phoneTel) : "",
+      tagline: String(source.tagline || "").trim(),
+      invoiceAccent: hex(source.invoiceAccent, "#b48624"),
+      invoiceGold: hex(source.invoiceGold, "#9d7219"),
+      invoiceInk: hex(source.invoiceInk, "#171717"),
+      idPrefix: prefix,
+      backupAppId: text(source.backupAppId, "Gold Mobile Mechanic"),
+      backupFilename: filename || "gold-mobile-mechanic-backup"
+    };
+  })();
+
+  // Inspection, discount, payments, reminders and the invoice QR live in
+  // docs/shop-extras.js. Optional on purpose: a page or test harness that
+  // loads only app.js keeps working, it just shows none of those cards.
+  const EXTRAS = window.ShopExtras || null;
+  const extra = (name, ...args) => (EXTRAS && typeof EXTRAS[name] === "function" ? EXTRAS[name](...args) : "");
+
+  function applyBrandChrome() {
+    const brandButton = document.querySelector(".brand");
+    if (brandButton) {
+      const home = brandButton.id === "homeButton";
+      brandButton.setAttribute("aria-label", home ? `${BRAND.name} home` : BRAND.name);
+      const mark = brandButton.querySelector(".brand-mark span");
+      if (mark) mark.textContent = BRAND.monogram;
+      const strong = brandButton.querySelector("strong");
+      if (strong) strong.textContent = BRAND.shortName;
+      const desk = brandButton.querySelector("small");
+      if (desk && home) desk.textContent = BRAND.deskLabel;
+    }
+    if (!document.body?.classList.contains("portal-body")) document.title = BRAND.name;
+    const boardTitle = document.querySelector("#boardView h2");
+    if (boardTitle) boardTitle.textContent = `Jobs saved with ${BRAND.name}`;
+  }
+
+  function withPrefix(id, kind) {
+    const pattern = new RegExp(`^${BRAND.idPrefix}-`);
+    return pattern.test(String(id || ""))
+      ? String(id).replace(pattern, `${BRAND.idPrefix}-${kind}-`)
+      : String(id || "");
+  }
+
+  applyBrandChrome();
+
   const $ = (id) => document.getElementById(id);
   const boardView = $("boardView");
   const jobView = $("jobView");
@@ -562,7 +621,7 @@
       String(now.getDate()).padStart(2, "0")
     ].join("");
     const token = crypto.randomUUID().replaceAll("-", "").slice(0, 4).toUpperCase();
-    return `GMM-${day}-${token}`;
+    return `${BRAND.idPrefix}-${day}-${token}`;
   }
 
   function parseCents(value) {
@@ -761,11 +820,13 @@
       .reduce((sum, line) => sum + estimateLineCents(line), 0);
     const shopSuppliesCents = Math.round(laborCents * percentOf(job.shopSuppliesPct) / 100);
     const subtotalCents = laborCents + materialsCents + quotedCents + shopSuppliesCents;
-    const taxCents = Math.round(subtotalCents * percentOf(job.taxRatePct) / 100);
-    const totalCents = subtotalCents + taxCents;
+    // A discount comes off before tax, and never below zero.
+    const discountCents = EXTRAS ? EXTRAS.discountCents(subtotalCents, job.discount) : 0;
+    const taxCents = Math.round((subtotalCents - discountCents) * percentOf(job.taxRatePct) / 100);
+    const totalCents = subtotalCents - discountCents + taxCents;
     const depositCents = Math.max(0, Math.round(Number(job.depositCents || 0)));
     return {
-      invoiceNumber: job.id.replace(/^GMM-/, "GMM-INV-"),
+      invoiceNumber: withPrefix(job.id, "INV"),
       createdAt: job.invoice?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       workSeconds,
@@ -782,6 +843,7 @@
       })),
       flatLabor: Boolean(job.flatLaborFromEstimate) && hasOwnLabor,
       shopSuppliesCents,
+      discountCents,
       taxCents,
       totalCents,
       depositCents,
@@ -1216,13 +1278,18 @@
   function persistInvoiceTerms(job) {
     const supplies = $("invoiceSuppliesInput");
     const tax = $("invoiceTaxInput");
-    if (!supplies && !tax) return false;
+    const discount = EXTRAS ? EXTRAS.readDiscount() : null;
+    if (!supplies && !tax && !discount) return false;
     const read = (input, current) => (input ? percentOf(Number.parseFloat(input.value || "0")) : percentOf(current));
     const nextSupplies = read(supplies, job.shopSuppliesPct);
     const nextTax = read(tax, job.taxRatePct);
-    if (nextSupplies === percentOf(job.shopSuppliesPct) && nextTax === percentOf(job.taxRatePct)) return false;
+    const priorDiscount = EXTRAS ? EXTRAS.normalizeDiscount(job.discount) : null;
+    const discountChanged = Boolean(discount && priorDiscount
+      && (discount.kind !== priorDiscount.kind || discount.value !== priorDiscount.value));
+    if (nextSupplies === percentOf(job.shopSuppliesPct) && nextTax === percentOf(job.taxRatePct) && !discountChanged) return false;
     job.shopSuppliesPct = nextSupplies;
     job.taxRatePct = nextTax;
+    if (discountChanged) job.discount = discount;
     queueJobSync(job);
     refreshRunningInvoice(job);
     return true;
@@ -1235,6 +1302,7 @@
         <span>Parts · ${money(draft.materialsCents)}</span>
         ${draft.quotedCents ? `<span>Quoted parts &amp; fees · ${money(draft.quotedCents)}</span>` : ""}
         ${draft.shopSuppliesCents ? `<span>Supplies · ${money(draft.shopSuppliesCents)}</span>` : ""}
+        ${draft.discountCents ? `<span>Discount · −${money(draft.discountCents)}</span>` : ""}
         ${draft.taxCents ? `<span>Tax · ${money(draft.taxCents)}</span>` : ""}
         <span>${job.receipts.length} receipt${job.receipts.length === 1 ? "" : "s"}</span>
       </div>
@@ -1392,7 +1460,7 @@
     $("shareEstimateButton")?.addEventListener("click", async () => {
       if (!(await estimateUploaded(job))) return;
       const firstName = String(job.customerName || "").trim().split(/\s+/)[0] || "there";
-      const text = `Hi ${firstName}, here's your estimate from Gold Mobile Mechanic. Approve what you'd like done and sign here: ${estimateLink(job)}`;
+      const text = `Hi ${firstName}, here's your estimate from ${BRAND.name}. Approve what you'd like done and sign here: ${estimateLink(job)}`;
       if (navigator.share) {
         try {
           await navigator.share({ title: "Your estimate", text });
@@ -2130,7 +2198,10 @@
       return;
     }
 
-    grid.innerHTML = groups.map((group) => {
+    const exportBar = EXTRAS
+      ? `<div class="customer-export"><button class="button button-quiet" type="button" id="exportCustomersButton">Download customer list (CSV)</button></div>`
+      : "";
+    grid.innerHTML = exportBar + groups.map((group) => {
       const review = group.needsReview
         ? `<p class="customer-review">Two different numbers under this name. Check it is one person.</p>`
         : "";
@@ -2161,6 +2232,12 @@
     // Bound once, on the container. Re-binding per button after an innerHTML
     // swap is how a tap ends up firing twice.
     grid.onclick = (event) => {
+      if (event.target.closest("#exportCustomersButton")) {
+        const byId = Object.fromEntries(state.jobs.map((job) => [job.id, job]));
+        const csv = EXTRAS.customersCsv(groups, byId);
+        downloadBlob(new Blob([csv], { type: "text/csv" }), `${BRAND.backupFilename.replace(/-backup$/, "")}-customers.csv`);
+        return;
+      }
       const button = event.target.closest("[data-job-id]");
       if (!button) return;
       openJob(button.dataset.jobId);
@@ -2184,7 +2261,10 @@
     const showArchived = Boolean(state.showArchivedJobs);
     const allJobs = [...state.jobs].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
     const archivedCount = allJobs.filter((job) => job.archived).length;
-    const jobs = allJobs.filter((job) => (showArchived ? job.archived : !job.archived));
+    const billingFilter = EXTRAS && !showArchived ? (state.billingFilter || "all") : "all";
+    const jobs = allJobs
+      .filter((job) => (showArchived ? job.archived : !job.archived))
+      .filter((job) => !EXTRAS || EXTRAS.matchesFilter(job, billingFilter));
 
     if (!allJobs.length) {
       $("jobGrid").innerHTML = `
@@ -2197,7 +2277,9 @@
       return;
     }
 
-    const emptyCopy = showArchived
+    const emptyCopy = billingFilter !== "all"
+      ? `<div class="empty-state"><strong>No jobs in this filter.</strong><p>Tap All to see every job.</p></div>`
+      : showArchived
       ? `<div class="empty-state"><strong>No archived jobs.</strong><p>Swipe left on a job to archive one that was started by mistake.</p></div>`
       : `<div class="empty-state"><strong>No active jobs.</strong><p>Create a work order, or show archived jobs below.</p><button class="button button-dark" id="emptyNewJob" type="button">Create job</button></div>`;
 
@@ -2220,6 +2302,7 @@
           <span class="job-card-top">
             <span class="job-id">${escapeHtml(job.id)}</span>
             <span class="status-pill ${escapeHtml(job.archived ? "archived" : job.status)}">${escapeHtml(statusLabel)}</span>
+            ${job.archived ? "" : extra("billingPill", job)}
           </span>
           <h3>${escapeHtml(vehicleName(job) || "Vehicle not named")}</h3>
           <p class="customer">${escapeHtml(job.customerName)}</p>
@@ -2243,7 +2326,20 @@
           </div>`
         : "";
 
-    $("jobGrid").innerHTML = `${listMarkup}${archivedToggle}`;
+    const extrasTop = EXTRAS && !showArchived
+      ? `${EXTRAS.boardRemindersPanel(allJobs)}${EXTRAS.billingFilterChips(billingFilter)}`
+      : "";
+    $("jobGrid").innerHTML = `${extrasTop}${listMarkup}${archivedToggle}`;
+
+    document.querySelectorAll("#jobGrid [data-billing-filter]").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.billingFilter = button.dataset.billingFilter;
+        renderBoard();
+      });
+    });
+    document.querySelectorAll("#jobGrid .reminder-chip[data-job-id]").forEach((button) => {
+      button.addEventListener("click", () => openJob(button.dataset.jobId));
+    });
 
     const emptyNew = $("emptyNewJob");
     if (emptyNew) emptyNew.addEventListener("click", openNewJob);
@@ -2357,13 +2453,14 @@
             <h2>${escapeHtml(job.invoice.invoiceNumber)}</h2>
             <p>${calendarDate(job.invoice.createdAt)} · ${escapeHtml(job.customerEmail || "Recipient email not entered")}</p>
           </div>
-          <span class="status-pill invoiced">Ready</span>
+          ${extra("billingPill", job) || `<span class="status-pill invoiced">Ready</span>`}
         </div>
         <div class="invoice-meta">
           <span>Labor · ${money(job.invoice.laborCents)}</span>
           <span>Parts · ${money(job.invoice.materialsCents)}</span>
           ${job.invoice.quotedCents ? `<span>Quoted parts &amp; fees · ${money(job.invoice.quotedCents)}</span>` : ""}
           ${job.invoice.shopSuppliesCents ? `<span>Supplies · ${money(job.invoice.shopSuppliesCents)}</span>` : ""}
+          ${job.invoice.discountCents ? `<span>Discount · −${money(job.invoice.discountCents)}</span>` : ""}
           ${job.invoice.taxCents ? `<span>Tax · ${money(job.invoice.taxCents)}</span>` : ""}
           <span>${job.receipts.length} receipt${job.receipts.length === 1 ? "" : "s"} filed</span>
         </div>
@@ -2710,6 +2807,7 @@
                 <div class="readout-row"><span class="detail-label">Email</span><strong>${escapeHtml(job.customerEmail || "Not entered")}</strong></div>
                 <div class="readout-row"><span class="detail-label">Vehicle</span><strong>${escapeHtml(vehicleName(job) || "Not entered")}</strong></div>
                 <div class="readout-row"><span class="detail-label">Plate</span><strong>${escapeHtml(job.vehiclePlate || "Not entered")}</strong></div>
+                ${extra("vehicleExtrasReadout", job)}
                 <div class="readout-row"><span class="detail-label">Hourly rate</span><strong>${money(job.laborRateCents)}</strong></div>
               </div>
             </div>
@@ -2746,6 +2844,7 @@
                     <span>Plate</span>
                     <input data-job-field="vehiclePlate" autocapitalize="characters" value="${escapeHtml(job.vehiclePlate || "")}" placeholder="Add it later">
                   </label>
+                  ${extra("vehicleExtrasFields", job)}
                 </div>
                 <p class="time-edit-note">The hourly rate lives with the labor total in the Job timer card above, so there is only ever one of it.</p>
                 <div class="save-row">
@@ -2754,6 +2853,8 @@
                 <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>
               </div>`}
           </article>
+
+          ${extra("inspectionCard", job, locked)}
 
           ${estimateMarkup(job, locked)}
 
@@ -2804,6 +2905,8 @@
             ${locked ? "" : `<div class="save-row"><button class="button button-quiet" id="saveSuggestionsButton" type="button">Save suggestions</button></div>
               <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>`}
           </article>
+
+          ${extra("remindersCard", job)}
         </div>
 
         <aside class="detail-column">
@@ -2843,11 +2946,14 @@
               <div class="form-grid invoice-terms">
                 <label class="field"><span>Shop supplies % of labor</span><input id="invoiceSuppliesInput" inputmode="decimal" value="${escapeHtml(String(percentOf(job.shopSuppliesPct)))}"></label>
                 <label class="field"><span>Sales tax %</span><input id="invoiceTaxInput" inputmode="decimal" value="${escapeHtml(String(percentOf(job.taxRatePct)))}"></label>
+                ${extra("discountFields", job)}
               </div>
+              ${extra("profitBlock", job, draft)}
               ${job.status === "completed" ? `<button class="button button-gold" id="createInvoiceButton" type="button">Create & share invoice</button>` : ""}
             </article>` : ""}
 
           ${invoiceMarkup(job)}
+          ${extra("paymentsCard", job)}
         </aside>
       </div>
 
@@ -2894,6 +3000,31 @@
 
   function bindJobEvents(job) {
     bindEstimateEvents(job);
+    if (EXTRAS) {
+      EXTRAS.bind(jobView, job, {
+        save: (target) => queueJobSync(target),
+        // Flush typed-but-unsaved fields first: a tap on an inspection pill
+        // must not throw away a labor figure typed a second earlier.
+        rerender: () => {
+          if (typeof flushOpenJobAutosave === "function") flushOpenJobAutosave();
+          void renderJob();
+        },
+        notify,
+        uid,
+        // Inspection lines go onto an estimate that has not been sent yet;
+        // once the customer has a link, the estimate is theirs to answer.
+        addEstimateLines(target, build) {
+          const estimate = ensureEstimate(target);
+          if (estimate.status && estimate.status !== "draft") {
+            notify("The estimate has already gone to the customer. Add these as a new estimate after they answer.", true);
+            return 0;
+          }
+          const lines = build(estimate.lines);
+          estimate.lines.push(...lines);
+          return lines.length;
+        }
+      });
+    }
     /**
      * Writes the customer and vehicle back onto the job. Every field on a work
      * order is correctable after the fact — a name heard wrong over a phone, a
@@ -2915,6 +3046,11 @@
         vehicleModel: read("vehicleModel") || job.vehicleModel || "",
         vehiclePlate: read("vehiclePlate").toUpperCase()
       };
+      // Odometer and unit # only exist when shop-extras.js drew them; a page
+      // without those inputs must not read their absence as a wipe.
+      for (const name of ["vehicleOdometer", "vehicleUnit"]) {
+        if (panel.querySelector(`[data-job-field="${name}"]`)) next[name] = read(name);
+      }
       const changed = Object.entries(next).some(([key, value]) => String(job[key] || "") !== value);
       if (!changed) return false;
       Object.assign(job, next);
@@ -3554,7 +3690,7 @@
       });
     });
 
-    ["invoiceSuppliesInput", "invoiceTaxInput"].forEach((id) => {
+    ["invoiceSuppliesInput", "invoiceTaxInput", "discountValueInput", "discountKindSelect"].forEach((id) => {
       $(id)?.addEventListener("change", () => {
         if (persistInvoiceTerms(job)) notifyAutoSaved();
       });
@@ -4796,42 +4932,52 @@
         <td>${money(receiptEffectiveCents(receipt))}</td>
       </tr>`).join("");
 
+    const shop = window.renderInvoiceShop ? window.renderInvoiceShop() : {
+      name: BRAND.name,
+      laborLine: BRAND.laborLine,
+      phoneHtml: "",
+      taglineHtml: "",
+      accent: BRAND.invoiceAccent,
+      gold: BRAND.invoiceGold,
+      ink: BRAND.invoiceInk
+    };
+
     return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(job.invoice.invoiceNumber)} — Gold Mobile Mechanic</title>
+  <title>${escapeHtml(job.invoice.invoiceNumber)} — ${escapeHtml(shop.name)}</title>
   <style>
-    *{box-sizing:border-box}body{margin:0;padding:40px;color:#171717;font:14px/1.5 Arial,sans-serif}
-    main,.receipt-page{max-width:820px;margin:0 auto}header{display:flex;justify-content:space-between;border-bottom:4px solid #b48624;padding-bottom:24px}
-    h1{margin:0;font-size:30px;letter-spacing:-.04em}h2{margin:8px 0 20px}.gold{color:#9d7219}.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-weight:700;color:#7a5a18}
+    *{box-sizing:border-box}body{margin:0;padding:40px;color:${shop.ink};font:14px/1.5 Arial,sans-serif}
+    main,.receipt-page{max-width:820px;margin:0 auto}header{display:flex;justify-content:space-between;gap:24px;border-bottom:4px solid ${shop.accent};padding-bottom:24px}
+    h1{margin:0;font-size:30px;letter-spacing:-.04em}h2{margin:8px 0 20px}.gold{color:${shop.gold}}.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-weight:700;color:${shop.gold}}
     .meta{text-align:right}.grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:30px 0}.box{border:1px solid #ddd;border-radius:10px;padding:16px}
     table{width:100%;border-collapse:collapse;margin:24px 0}th,td{border-bottom:1px solid #ddd;padding:12px 8px;text-align:left}th:last-child,td:last-child{text-align:right}
-    .totals{margin-left:auto;width:320px}.totals div{display:flex;justify-content:space-between;padding:8px 0}.total{border-top:2px solid #171717;font-size:20px;font-weight:800}
-    .notes{margin-top:36px;white-space:pre-wrap}.receipt-page{break-before:page;padding-top:24px}.receipt-page img{max-width:100%;max-height:930px;object-fit:contain;border:1px solid #ddd}
-    ul{margin:8px 0 0;padding-left:18px}@media(max-width:600px){body{padding:22px}.grid{grid-template-columns:1fr}.totals{width:100%}}@media print{body{padding:0}}
+    .totals{margin-left:auto;width:320px}.totals div{display:flex;justify-content:space-between;padding:8px 0}.total{border-top:2px solid ${shop.ink};font-size:20px;font-weight:800}
+    .notes{margin-top:36px;white-space:pre-wrap}.qr{margin-top:10px;display:inline-flex;flex-direction:column;align-items:center;gap:2px}.qr small{font-size:10px;color:#666}.receipt-page{break-before:page;padding-top:24px}.receipt-page img{max-width:100%;max-height:930px;object-fit:contain;border:1px solid #ddd}
+    a{color:${shop.ink}}ul{margin:8px 0 0;padding-left:18px}@media(max-width:600px){body{padding:22px}.grid{grid-template-columns:1fr}.totals{width:100%}header{display:block}.meta{text-align:left;margin-top:16px}}@media print{body{padding:0}}
   </style>
 </head>
 <body>
   <main>
     <header>
-      <div><p class="eyebrow">Gold Mobile Mechanic</p><h1>Service <span class="gold">Invoice</span></h1></div>
-      <div class="meta"><strong>${escapeHtml(job.invoice.invoiceNumber)}</strong><br>${calendarDate(job.invoice.createdAt)}<br>Job ${escapeHtml(job.id)}</div>
+      <div><p class="eyebrow">${escapeHtml(shop.name)}</p><h1>Service <span class="gold">Invoice</span></h1>${shop.phoneHtml}${shop.taglineHtml}</div>
+      <div class="meta"><strong>${escapeHtml(job.invoice.invoiceNumber)}</strong><br>${calendarDate(job.invoice.createdAt)}<br>Job ${escapeHtml(job.id)}${EXTRAS && EXTRAS.dueDate(job) ? `<br>Due ${calendarDate(EXTRAS.dueDate(job).toISOString())}` : ""}<br>${extra("invoiceQrHtml", customerPortalLink(job))}</div>
     </header>
     <div class="grid">
       <div class="box"><span class="eyebrow">Bill to</span><br><strong>${escapeHtml(job.customerName)}</strong><br>${escapeHtml(job.customerPhone || "Phone not provided")}<br>${escapeHtml(job.customerEmail || "Email not provided")}</div>
-      <div class="box"><span class="eyebrow">Vehicle</span><br><strong>${escapeHtml(vehicleName(job))}</strong><br>${escapeHtml(job.vehiclePlate || "No plate recorded")}</div>
+      <div class="box"><span class="eyebrow">Vehicle</span><br><strong>${escapeHtml(vehicleName(job))}</strong><br>${escapeHtml(job.vehiclePlate || "No plate recorded")}${job.vehicleOdometer ? `<br>Odometer ${escapeHtml(job.vehicleOdometer)}` : ""}${job.vehicleUnit ? `<br>Unit ${escapeHtml(job.vehicleUnit)}` : ""}</div>
     </div>
     <div class="box"><span class="eyebrow">Agreed work</span><p>${escapeHtml(job.agreedWork)}</p>
-      ${job.estimate?.status === "responded" && job.estimate.convertedAt ? `<p><strong>Estimate ${escapeHtml(job.id.replace(/^GMM-/, "GMM-EST-"))} approved and signed by ${escapeHtml(job.estimate.signatureName || "the customer")} on ${calendarDate(job.estimate.respondedAt)}.</strong></p>` : ""}</div>
+      ${job.estimate?.status === "responded" && job.estimate.convertedAt ? `<p><strong>Estimate ${escapeHtml(withPrefix(job.id, "EST"))} approved and signed by ${escapeHtml(job.estimate.signatureName || "the customer")} on ${calendarDate(job.estimate.respondedAt)}.</strong></p>` : ""}</div>
     ${agreedMaterialsMarkup}
     <table>
       <thead><tr><th>Service / part</th><th>Qty / hours</th><th>Rate</th><th>Amount</th></tr></thead>
       <tbody>
         ${job.invoice.flatLabor
           ? `<tr><td>Labor (approved estimate)</td><td>Flat rate</td><td></td><td>${money(job.invoice.laborCents)}</td></tr>`
-          : `<tr><td>Mobile mechanic labor</td><td>${(job.invoice.workSeconds / 3600).toFixed(2)} hrs</td><td>${money(job.laborRateCents)}/hr</td><td>${money(job.invoice.laborCents)}</td></tr>`}
+          : `<tr><td>${escapeHtml(shop.laborLine)}</td><td>${(job.invoice.workSeconds / 3600).toFixed(2)} hrs</td><td>${money(job.laborRateCents)}/hr</td><td>${money(job.invoice.laborCents)}</td></tr>`}
         ${(job.invoice.quotedLines || []).map((line) => `<tr><td>${escapeHtml(line.description)}</td><td>${escapeHtml(String(line.quantity))}</td><td>${money(line.unitCents)}</td><td>${money(line.amountCents)}</td></tr>`).join("")}
         ${receiptRowsMarkup}
       </tbody>
@@ -4841,11 +4987,14 @@
       ${job.invoice.quotedCents ? `<div><span>Parts &amp; fees (approved estimate)</span><strong>${money(job.invoice.quotedCents)}</strong></div>` : ""}
       <div><span>Parts (from receipts)</span><strong>${money(job.invoice.materialsCents)}</strong></div>
       ${job.invoice.shopSuppliesCents ? `<div><span>Shop supplies</span><strong>${money(job.invoice.shopSuppliesCents)}</strong></div>` : ""}
+      ${job.invoice.discountCents ? `<div><span>Discount</span><strong>−${money(job.invoice.discountCents)}</strong></div>` : ""}
       ${job.invoice.taxCents ? `<div><span>Sales tax</span><strong>${money(job.invoice.taxCents)}</strong></div>` : ""}
       <div class="total"><span>Total</span><span>${money(job.invoice.totalCents)}</span></div>
       ${job.invoice.depositCents ? `<div><span>Deposit received</span><strong>−${money(job.invoice.depositCents)}</strong></div>
       <div class="total"><span>Balance due</span><span>${money(job.invoice.balanceDueCents)}</span></div>` : ""}
+      ${extra("invoicePaymentsHtml", job)}
     </div>
+    ${extra("invoiceInspectionHtml", job)}
     <div class="notes box"><span class="eyebrow">Mechanic's suggestions</span><p>${escapeHtml(job.suggestions || "No additional suggestions.")}</p></div>
     <div class="notes box"><span class="eyebrow">Difficulty</span><p>${escapeHtml(job.difficultyLevel || "Standard")}</p></div>
     <p>${job.receipts.length} receipt${job.receipts.length === 1 ? "" : "s"} filed with this invoice.</p>
@@ -4883,7 +5032,7 @@
       try {
         await navigator.share({
           title: job.invoice.invoiceNumber,
-          text: `Gold Mobile Mechanic invoice for ${vehicleName(job)}`,
+          text: `${BRAND.name} invoice for ${vehicleName(job)}`,
           files: [file]
         });
         return true;
@@ -4900,7 +5049,9 @@
   function offerStripeLink(job) {
     const dialog = $("stripeDialog");
     if (!dialog || !job.invoice) return;
-    $("stripeDialogTotal").textContent = money(job.invoice.balanceDueCents ?? job.invoice.totalCents);
+    $("stripeDialogTotal").textContent = money(EXTRAS
+      ? EXTRAS.invoiceBalance(job).balanceCents
+      : (job.invoice.balanceDueCents ?? job.invoice.totalCents));
     const send = $("stripeDialogSend");
     const fresh = send.cloneNode(true);
     send.replaceWith(fresh);
@@ -4951,7 +5102,7 @@
         : money(link.totalCents);
       const depositCents = Number(job.invoice?.depositCents || 0);
       const text = [
-        `Hi ${firstName}, here's a secure card payment link for Gold Mobile Mechanic invoice ${link.invoiceNumber}.`,
+        `Hi ${firstName}, here's a secure card payment link for ${BRAND.name} invoice ${link.invoiceNumber}.`,
         `${depositCents ? `Balance due after your ${money(depositCents)} deposit` : "Total"}: ${feeLine}`,
         link.url
       ].join("\n\n");
@@ -4983,11 +5134,11 @@
 
   function prepareEmail(job) {
     const recipient = job.customerEmail || "";
-    const subject = `${job.invoice.invoiceNumber} — Gold Mobile Mechanic`;
+    const subject = `${job.invoice.invoiceNumber} — ${BRAND.name}`;
     const body = [
       `Hi ${job.customerName},`,
       "",
-      `Your Gold Mobile Mechanic invoice for ${vehicleName(job)} is ready.`,
+      `Your ${BRAND.name} invoice for ${vehicleName(job)} is ready.`,
       `Invoice total: ${money(job.invoice.totalCents)}`,
       ...(job.invoice.depositCents ? [`Deposit received: ${money(job.invoice.depositCents)}`, `Balance due: ${money(job.invoice.balanceDueCents)}`] : []),
       "",
@@ -5012,13 +5163,13 @@
         }
       }
       const payload = {
-        app: "Gold Mobile Mechanic",
+        app: BRAND.backupAppId,
         version: 1,
         exportedAt: new Date().toISOString(),
         state,
         receiptFiles
       };
-      const filename = `gold-mobile-mechanic-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      const filename = `${BRAND.backupFilename}-${new Date().toISOString().slice(0, 10)}.json`;
       downloadBlob(new Blob([JSON.stringify(payload)], { type: "application/json" }), filename);
       notify("Full phone backup downloaded.");
     } catch {
@@ -5029,10 +5180,10 @@
   async function restoreData(file) {
     try {
       const payload = JSON.parse(await file.text());
-      if (payload?.app !== "Gold Mobile Mechanic" || payload?.version !== 1 || !Array.isArray(payload?.state?.jobs)) {
+      if (payload?.app !== BRAND.backupAppId || payload?.version !== 1 || !Array.isArray(payload?.state?.jobs)) {
         throw new Error("Invalid backup");
       }
-      if (!window.confirm("Replace all Gold Mobile Mechanic jobs and receipts currently saved on this phone?")) return;
+      if (!window.confirm(`Replace all ${BRAND.name} jobs and receipts currently saved on this phone?`)) return;
       await clearReceiptStore();
       for (const receipt of payload.receiptFiles || []) {
         if (receipt.id && receipt.dataUrl) await storeReceipt(receipt.id, dataUrlToBlob(receipt.dataUrl));
@@ -5049,7 +5200,7 @@
       showBoard();
       notify("Backup restored and queued for cloud sync.");
     } catch {
-      notify("That file is not a valid Gold Mobile Mechanic backup.", true);
+      notify(`That file is not a valid ${BRAND.name} backup.`, true);
     } finally {
       $("restoreInput").value = "";
     }

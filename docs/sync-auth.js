@@ -92,8 +92,9 @@
 
     pairing = (async () => {
       try {
+        const shopName = (window.SHOP_BRAND && window.SHOP_BRAND.name) || "Gold Mobile Mechanic";
         const pin = window.prompt(
-          "Enter your Gold Mobile Mechanic PIN to pair this phone.\n\nYou only do this once on this device."
+          `Enter your ${shopName} PIN to pair this phone.\n\nYou only do this once on this device.`
         );
         if (pin === null) {
           declined = true;

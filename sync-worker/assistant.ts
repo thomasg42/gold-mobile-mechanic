@@ -52,6 +52,13 @@ export interface AssistantEnv {
    * buttons rather than presenting one that silently fails.
    */
   ANTHROPIC_API_KEY?: string;
+  /** Shop name spoken in the field app. Absent, she still says Gold Mobile Mechanic. */
+  SHOP_NAME?: string;
+}
+
+function shopLabel(env: { SHOP_NAME?: string }) {
+  const name = String(env.SHOP_NAME || "").trim();
+  return name || "Gold Mobile Mechanic";
 }
 
 /** Her name, in one place. */
@@ -449,7 +456,7 @@ export async function invoiceTurn(
     system: [
       {
         type: "text",
-        text: INVOICE_SYSTEM,
+        text: INVOICE_SYSTEM.replace("Gold Mobile Mechanic", shopLabel(env)),
         // The prompt is byte-stable across every turn of every interview, so it
         // is worth caching; the vehicle list below it is not.
         cache_control: { type: "ephemeral" },
@@ -587,7 +594,7 @@ export async function chatTurn(
       max_tokens: 8_000,
       output_config: { effort: "medium" },
       system: [
-        { type: "text", text: CHAT_SYSTEM, cache_control: { type: "ephemeral" } },
+        { type: "text", text: CHAT_SYSTEM.replace("Gold Mobile Mechanic", shopLabel(env)), cache_control: { type: "ephemeral" } },
         { type: "text", text: jobContextBlock(payload.job) },
       ],
       tools: [

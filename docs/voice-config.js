@@ -38,7 +38,7 @@
  * ---------------------------------------------------------------------------
  */
 window.VoiceConfig = {
-  business: "Gold Mobile Mechanic",
+  business: (window.SHOP_BRAND && window.SHOP_BRAND.name) || "Gold Mobile Mechanic",
 
   // Opening a job is no longer scripted — the shop agent asks its own
   // questions (see assistant.js). What is left here is the receipt and

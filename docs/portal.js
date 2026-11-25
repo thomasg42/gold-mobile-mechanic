@@ -18,6 +18,21 @@
   "use strict";
 
   const SYNC_API = "https://gold-mobile-mechanic-sync.forevergoldai.workers.dev";
+  const BRAND_NAME = (window.SHOP_BRAND && window.SHOP_BRAND.name) || "Gold Mobile Mechanic";
+  const BRAND_SHORT = (window.SHOP_BRAND && window.SHOP_BRAND.shortName) || "Gold Mobile";
+  const BRAND_MARK = (window.SHOP_BRAND && window.SHOP_BRAND.monogram) || "G";
+
+  const brandLink = document.querySelector(".brand");
+  if (brandLink) {
+    brandLink.setAttribute("aria-label", BRAND_NAME);
+    const mark = brandLink.querySelector(".brand-mark span");
+    if (mark) mark.textContent = BRAND_MARK;
+    const strong = brandLink.querySelector("strong");
+    if (strong) strong.textContent = BRAND_SHORT;
+  }
+  if (!String(window.location.hash || "").startsWith("#estimate/")) {
+    document.title = `Customers · ${BRAND_NAME}`;
+  }
 
   const $ = (id) => document.getElementById(id);
   const directoryView = $("portalDirectory");
@@ -115,6 +130,24 @@
           <strong>${escapeHtml(money(cents))}</strong>
         </div>`)
       .join("");
+    const discount = Number(invoice.discountCents || 0)
+      ? `<div class="portal-line"><span>Discount</span><strong>−${escapeHtml(money(invoice.discountCents))}</strong></div>`
+      : "";
+    const paid = Number(invoice.paidCents || 0);
+    const owedLines = invoice.voided
+      ? `<div class="portal-line portal-total"><span>This invoice was voided</span><strong>${escapeHtml(money(0))} owed</strong></div>`
+      : `${Number(invoice.depositCents || 0) ? `<div class="portal-line"><span>Deposit received</span><strong>−${escapeHtml(money(invoice.depositCents))}</strong></div>` : ""}
+        ${paid ? `<div class="portal-line"><span>Payments received</span><strong>−${escapeHtml(money(paid))}</strong></div>` : ""}
+        ${Number(invoice.depositCents || 0) || paid ? `<div class="portal-line portal-total"><span>${Number(invoice.balanceDueCents || 0) ? "Balance due" : "Paid in full"}</span><strong>${escapeHtml(money(invoice.balanceDueCents))}</strong></div>` : ""}`;
+    const ratingCopy = { good: "Good", fair: "Watch", poor: "Needs work" };
+    const inspection = Array.isArray(invoice.inspection) ? invoice.inspection : [];
+    const flagged = inspection.filter((item) => item.rating !== "good");
+    const inspectionMarkup = inspection.length ? `
+      <div class="portal-notes">
+        <span class="detail-label">Vehicle inspection</span>
+        <p>${escapeHtml(String(inspection.length - flagged.length))} of ${escapeHtml(String(inspection.length))} items checked good.</p>
+        ${flagged.map((item) => `<p><span class="status-pill billing-${item.rating === "poor" ? "past_due" : "unpaid"}">${escapeHtml(ratingCopy[item.rating] || "")}</span> ${escapeHtml(item.label)}${item.note ? ` — ${escapeHtml(item.note)}` : ""}</p>`).join("")}
+      </div>` : "";
 
     return `
       <article class="content-card portal-invoice">
@@ -130,13 +163,13 @@
           ? `<p class="portal-hours">Flat-rate labor from your approved estimate</p>`
           : invoice.workSeconds ? `<p class="portal-hours">${escapeHtml(hoursLabel(invoice.workSeconds))} of labor</p>` : ""}
         ${lines}
+        ${discount}
         <div class="portal-line portal-total">
           <span>Total</span>
           <strong>${escapeHtml(money(invoice.totalCents))}</strong>
         </div>
-        ${Number(invoice.depositCents || 0) ? `
-          <div class="portal-line"><span>Deposit received</span><strong>−${escapeHtml(money(invoice.depositCents))}</strong></div>
-          <div class="portal-line portal-total"><span>Balance due</span><strong>${escapeHtml(money(invoice.balanceDueCents))}</strong></div>` : ""}
+        ${owedLines}
+        ${inspectionMarkup}
         ${invoice.suggestions ? `
           <div class="portal-notes">
             <span class="detail-label">What we recommended next</span>
@@ -254,7 +287,7 @@
 
   async function openEstimate(token) {
     estimateToken = token;
-    document.title = "Your estimate · Gold Mobile Mechanic";
+    document.title = `Your estimate · ${BRAND_NAME}`;
     const brandLabel = document.querySelector(".brand small");
     if (brandLabel) brandLabel.textContent = "Estimate";
     directoryView.classList.add("hidden");

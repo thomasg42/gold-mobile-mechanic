@@ -55,6 +55,11 @@ interface Env extends AssistantEnv {
    * before this is called, so a failed email never loses the request.
    */
   BOOKING_NOTIFY_URL?: string;
+  /**
+   * Shop name printed on the Stripe card charge. Plain var in
+   * wrangler.sync.jsonc. Absent, the charge still says Gold Mobile Mechanic.
+   */
+  SHOP_NAME?: string;
 }
 
 type StoredJobRow = {
@@ -76,6 +81,11 @@ const BOOKING_ZONE = "America/Denver";
 const BOOKING_DAYS = new Set([0, 1, 2, 3]); // Sunday through Wednesday.
 const DEFAULT_BOOKING_WEEKS = 3;
 const MAX_BOOKING_WEEKS = 6;
+
+function shopLabel(env: { SHOP_NAME?: string }) {
+  const name = String(env.SHOP_NAME || "").trim();
+  return name || "Gold Mobile Mechanic";
+}
 
 // Voice proxy limits. The ElevenLabs key is billable, so every route that
 // spends it is capped on size and on calls-per-minute per caller.
@@ -839,8 +849,52 @@ type PortalInvoice = {
   taxCents: unknown;
   depositCents: unknown;
   balanceDueCents: unknown;
+  discountCents: unknown;
+  paidCents: number;
+  voided: boolean;
+  inspection: PortalInspectionItem[];
   flatLabor: boolean;
 };
+
+type PortalInspectionItem = { group: string; label: string; rating: string; note: string };
+
+const INSPECTION_RATINGS = new Set(["good", "fair", "poor"]);
+
+/**
+ * The customer's view of a walkaround inspection: rated items with the
+ * mechanic's note. Photos and internal ids stay on the phone. Mirrors
+ * portalInspection in docs/shop-extras.js.
+ */
+function portalInspectionItems(value: unknown): PortalInspectionItem[] {
+  const items = (value as { items?: unknown })?.items;
+  if (!Array.isArray(items)) return [];
+  return items
+    .filter((item) => item && typeof item === "object" && INSPECTION_RATINGS.has(String((item as Record<string, unknown>).rating)))
+    .slice(0, 80)
+    .map((item) => {
+      const row = item as Record<string, unknown>;
+      return {
+        group: String(row.group || "").slice(0, 60),
+        label: String(row.label || "").slice(0, 80),
+        rating: String(row.rating),
+        note: String(row.note || "").slice(0, 280),
+      };
+    });
+}
+
+/** Money received against the filed bill, net of refunds. Voided rows count for nothing. */
+function portalPaidCents(value: unknown): number {
+  if (!Array.isArray(value)) return 0;
+  let net = 0;
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    if (row.voided) continue;
+    const amount = Math.max(0, Math.round(Number(row.amountCents) || 0));
+    net += row.kind === "refund" ? -amount : amount;
+  }
+  return net;
+}
 
 type PortalCustomer = {
   id: string;
@@ -900,7 +954,15 @@ async function portalCustomers(env: Env): Promise<PortalCustomer[]> {
       shopSuppliesCents: invoice.shopSuppliesCents ?? 0,
       taxCents: invoice.taxCents ?? 0,
       depositCents: invoice.depositCents ?? 0,
-      balanceDueCents: invoice.balanceDueCents ?? invoice.totalCents ?? 0,
+      // What is still owed after payments recorded on the phone. Written off
+      // and warranty are the shop's internal calls and are not published.
+      balanceDueCents: job.billingFlag === "void"
+        ? 0
+        : Math.max(0, Math.round(Number(invoice.balanceDueCents ?? invoice.totalCents ?? 0) || 0) - portalPaidCents(job.payments)),
+      discountCents: invoice.discountCents ?? 0,
+      paidCents: Math.max(0, portalPaidCents(job.payments)),
+      voided: job.billingFlag === "void",
+      inspection: portalInspectionItems(job.inspection),
       flatLabor: Boolean(invoice.flatLabor),
     });
     customers.set(id, customer);
@@ -1339,11 +1401,16 @@ async function createPaymentLink(
     return json(request, { error: "File the invoice before sending a payment link." }, 409);
   }
   const invoiceNumber = String(invoice.invoiceNumber || jobId);
-  // A deposit already taken comes off: the card link charges what is still owed.
+  if (job.billingFlag === "void") {
+    return json(request, { error: "This invoice is void. There is nothing to charge." }, 409);
+  }
+  // A deposit or a payment already recorded on the phone comes off: the card
+  // link charges only what is still owed.
   const depositCents = Math.max(0, Math.round(Number(invoice.depositCents) || 0));
-  const invoiceCents = Math.round(Number(invoice.balanceDueCents ?? invoice.totalCents) || 0);
-  if (depositCents && invoiceCents <= 0) {
-    return json(request, { error: "The deposit already covers this bill. Nothing is left to charge." }, 400);
+  const paidCents = portalPaidCents(job.payments);
+  const invoiceCents = Math.max(0, Math.round(Number(invoice.balanceDueCents ?? invoice.totalCents) || 0) - paidCents);
+  if ((depositCents || paidCents > 0) && invoiceCents <= 0) {
+    return json(request, { error: "Payments already cover this bill. Nothing is left to charge." }, 400);
   }
   if (invoiceCents < STRIPE_MIN_CENTS) {
     return json(request, { error: "Stripe can't charge a bill under $0.50." }, 400);
@@ -1414,7 +1481,7 @@ async function createPaymentLink(
       "metadata[gmm_job]": jobId,
       "metadata[gmm_invoice]": invoiceNumber,
       "metadata[stripe_customer]": customerId,
-      "payment_intent_data[description]": `Gold Mobile Mechanic ${invoiceNumber}`,
+      "payment_intent_data[description]": `${shopLabel(env)} ${invoiceNumber}`,
       "payment_intent_data[metadata][gmm_job]": jobId,
       "payment_intent_data[metadata][gmm_invoice]": invoiceNumber,
       "payment_intent_data[metadata][stripe_customer]": customerId,

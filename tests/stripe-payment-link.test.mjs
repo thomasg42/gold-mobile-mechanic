@@ -223,8 +223,33 @@ test("payment link route builds one link from the filed invoice", async () => {
       updatedAt: "2026-10-16T22:00:00.000Z" } });
     r = await call("/api/jobs/GMM-0042/payment-link", { method: "POST", body: {} });
     assert.equal(r.status, 400);
-    assert.match((await r.json()).error, /deposit already covers/);
+    assert.match((await r.json()).error, /already cover this bill/);
     assert.equal(stripeCalls.length, callsBeforeCovered);
+
+    // Cash already recorded on the phone comes off the card link too; a
+    // removed (voided) payment does not.
+    await call("/api/jobs/GMM-0042", { method: "PUT", body: { ...job,
+      invoice: { ...job.invoice, depositCents: 10000, balanceDueCents: 38750 },
+      payments: [{ id: "p1", amountCents: 8750, method: "Cash" }, { id: "p2", amountCents: 5000, voided: true }],
+      updatedAt: "2026-10-16T23:00:00.000Z" } });
+    r = await call("/api/jobs/GMM-0042/payment-link", { method: "POST", body: {} });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).invoiceCents, 30000, "38750 owed − 8750 cash");
+
+    // Paid in full on the phone: nothing to charge, and no Stripe call.
+    const callsBeforePaid = stripeCalls.length;
+    await call("/api/jobs/GMM-0042", { method: "PUT", body: { ...job,
+      payments: [{ id: "p1", amountCents: 48750, method: "Cash" }],
+      updatedAt: "2026-10-17T00:00:00.000Z" } });
+    r = await call("/api/jobs/GMM-0042/payment-link", { method: "POST", body: {} });
+    assert.equal(r.status, 400);
+    assert.equal(stripeCalls.length, callsBeforePaid);
+
+    // A void invoice is never charged.
+    await call("/api/jobs/GMM-0042", { method: "PUT", body: { ...job, billingFlag: "void",
+      updatedAt: "2026-10-17T01:00:00.000Z" } });
+    r = await call("/api/jobs/GMM-0042/payment-link", { method: "POST", body: {} });
+    assert.equal(r.status, 409);
 
     // Health reports the key is configured.
     r = await call("/api/health");

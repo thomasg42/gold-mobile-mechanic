@@ -2639,3 +2639,115 @@ button {
 .ai-estimate-total { margin: 4px 0 8px; }
 .ai-estimate-jobs { margin: 0 0 8px; padding-left: 18px; display: grid; gap: 6px; }
 .ai-tag { display: inline-block; font-size: .75rem; padding: 1px 6px; border-radius: 999px; border: 1px solid currentColor; opacity: .8; }
+
+/* ---------- Shop extras (shop-extras.js): inspection, payments, reminders ----------
+   Working-tool screens: no animation, big tap targets for one hand. */
+
+.status-pill.billing-unpaid { background: #f3e6c4; color: #6f4f0c; }
+.status-pill.billing-partial { background: #dce8f2; color: #174d77; }
+.status-pill.billing-paid { background: #d7ede2; color: #145638; }
+.status-pill.billing-past_due { background: #f4d9d5; color: #7c2219; }
+.status-pill.billing-warranty { background: #e4def3; color: #43307a; }
+.status-pill.billing-written_off,
+.status-pill.billing-void { background: #e1e3e5; color: #5a6066; }
+
+.job-card-top { flex-wrap: wrap; gap: 6px; }
+
+.billing-filter,
+.reminder-board,
+.customer-export {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.reminder-board { flex-direction: column; align-items: stretch; }
+.reminder-board .eyebrow { margin: 0; }
+
+.reminder-chip {
+  min-height: 48px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-dark);
+  border-radius: 12px;
+  background: var(--ink-soft);
+  color: var(--paper);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.reminder-chip.is-overdue { border-color: var(--red); }
+
+.inspect-group { border-top: 1px solid var(--line); padding: 6px 0; }
+.inspect-group summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.inspect-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px dashed var(--line);
+}
+
+.inspect-label { font-weight: 600; }
+.inspect-choice { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+
+.inspect-pill {
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--white);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.inspect-pill.inspect-good.is-on { background: var(--green); border-color: var(--green); color: #fff; }
+.inspect-pill.inspect-fair.is-on { background: #c58a16; border-color: #c58a16; color: #fff; }
+.inspect-pill.inspect-poor.is-on { background: var(--red); border-color: var(--red); color: #fff; }
+
+.inspect-note {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font: inherit;
+}
+
+.inspect-note-read { margin: 0; color: var(--slate); }
+.inspect-photo { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.inspect-photo img { width: 96px; height: 72px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); }
+.inspect-photo-add { min-height: 44px; display: inline-flex; align-items: center; cursor: pointer; }
+
+.discount-input { display: flex; gap: 6px; }
+.discount-input input { flex: 1; min-width: 0; }
+.discount-input select { min-height: 44px; }
+
+.profit-toggle { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.profit-toggle summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--slate); }
+
+.payment-list,
+.reminder-list { list-style: none; margin: 0 0 12px; padding: 0; }
+
+.payment-list li,
+.reminder-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-height: 44px;
+  border-bottom: 1px solid var(--line);
+}
+
+.payment-list li span,
+.reminder-list li span { flex: 1; min-width: 160px; }
+.reminder-list li.is-done span { text-decoration: line-through; color: var(--slate); }
+.payment-form { margin-top: 8px; }

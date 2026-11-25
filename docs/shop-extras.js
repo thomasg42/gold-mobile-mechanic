@@ -348,6 +348,102 @@
     });
   }
 
+
+  // ---------- Text the invoice ----------
+
+  /**
+   * An sms: link that opens the phone's own Messages app with the text
+   * written. The owner presses send himself; nothing is sent from here.
+   */
+  function smsHref(phone, body) {
+    let digits = String(phone || "").replace(/[^0-9]/g, "");
+    if (digits.length === 10) digits = `1${digits}`;
+    const to = digits.length === 11 ? `+${digits}` : "";
+    return `sms:${to}?&body=${encodeURIComponent(String(body || ""))}`;
+  }
+
+  /** The card link only counts while it is for exactly what is still owed. */
+  function payNowUrl(job) {
+    const link = job && job.paymentLink;
+    if (!link || !/^https:\/\/(buy|checkout)\.stripe\.com\//.test(String(link.url || ""))) return "";
+    if (job.billingFlag === "void") return "";
+    const sum = invoiceBalance(job);
+    if (!sum || !sum.balanceCents) return "";
+    return cents(link.invoiceCents) === sum.balanceCents ? String(link.url) : "";
+  }
+
+  function invoiceTextBody(job, shopName, portalLink) {
+    const first = String(job.customerName || "").trim().split(/\s+/)[0] || "there";
+    const sum = invoiceBalance(job);
+    const car = [job.vehicleYear, job.vehicleMake, job.vehicleModel].filter(Boolean).join(" ");
+    const lines = [`Hi ${first}, this is ${shopName}. Your invoice${car ? ` for the ${car}` : ""} is ready.`];
+    if (sum) lines.push(sum.balanceCents ? `Balance due: ${money(sum.balanceCents)}.` : "It's paid in full. Thank you!");
+    if (portalLink) lines.push(`View it here: ${portalLink}`);
+    const pay = payNowUrl(job);
+    if (pay) lines.push(`Pay by card: ${pay}`);
+    return lines.join("\n");
+  }
+
+  // ---------- Fleet view ----------
+
+  /** One customer's trucks and what they owe across every filed invoice. */
+  function fleetSummary(jobs) {
+    const units = [];
+    const seen = new Set();
+    let owed = 0;
+    let invoiced = 0;
+    let open = 0;
+    for (const job of Array.isArray(jobs) ? jobs : []) {
+      const car = [job.vehicleYear, job.vehicleMake, job.vehicleModel].filter(Boolean).join(" ");
+      const label = [job.vehicleUnit ? `Unit ${job.vehicleUnit}` : "", car, job.vehiclePlate || ""].filter(Boolean).join(" · ");
+      const key = String(job.vehicleUnit || job.vehiclePlate || car).toLowerCase();
+      if (label && key && !seen.has(key)) {
+        seen.add(key);
+        units.push(label);
+      }
+      if (job.status === "invoiced" && job.invoice && job.billingFlag !== "void") {
+        invoiced += cents(job.invoice.totalCents);
+        if (!job.billingFlag) {
+          const due = invoiceBalance(job).balanceCents;
+          owed += due;
+          if (due) open += 1;
+        }
+      }
+    }
+    return { units, owedCents: owed, invoicedCents: invoiced, openInvoices: open };
+  }
+
+  /** A one-page printable statement: every filed invoice and what is left. */
+  function statementHtml(name, jobs, shop, now = Date.now()) {
+    const rows = (Array.isArray(jobs) ? jobs : [])
+      .filter((job) => job.status === "invoiced" && job.invoice && job.billingFlag !== "void")
+      .sort((a, b) => String(a.invoice.createdAt).localeCompare(String(b.invoice.createdAt)));
+    const sum = fleetSummary(rows);
+    const accent = /^#[0-9a-fA-F]{6}$/.test(String(shop.accent || "")) ? shop.accent : "#171717";
+    const date = (iso) => (iso ? new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "");
+    const body = rows.map((job) => {
+      const bal = job.billingFlag ? 0 : invoiceBalance(job).balanceCents;
+      const car = [job.vehicleUnit ? `Unit ${job.vehicleUnit}` : "", [job.vehicleYear, job.vehicleMake, job.vehicleModel].filter(Boolean).join(" ")].filter(Boolean).join(" · ");
+      return `<tr><td>${escapeHtml(date(job.invoice.createdAt))}</td><td>${escapeHtml(job.invoice.invoiceNumber || job.id)}</td><td>${escapeHtml(car)}</td><td>${money(job.invoice.totalCents)}</td><td>${job.billingFlag ? escapeHtml(BILLING_COPY[job.billingFlag]) : money(bal)}</td></tr>`;
+    }).join("");
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Statement — ${escapeHtml(name)}</title>
+<style>body{margin:0;padding:32px;font:14px/1.5 Arial,sans-serif;color:#171717}main{max-width:820px;margin:0 auto}header{border-bottom:4px solid ${accent};padding-bottom:16px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}h1{margin:0}table{width:100%;border-collapse:collapse;margin:24px 0}th,td{border-bottom:1px solid #ddd;padding:10px 6px;text-align:left}th:nth-child(n+4),td:nth-child(n+4){text-align:right}.owed{font-size:22px;font-weight:800;text-align:right}@media print{body{padding:0}}</style></head>
+<body><main><header><div><strong>${escapeHtml(shop.name || "")}</strong>${shop.phoneHtml || ""}<h1>Statement</h1></div><div>${escapeHtml(name)}<br>${escapeHtml(date(new Date(now).toISOString()))}</div></header>
+<table><thead><tr><th>Date</th><th>Invoice</th><th>Vehicle</th><th>Total</th><th>Still owed</th></tr></thead><tbody>${body || `<tr><td colspan="5">No filed invoices.</td></tr>`}</tbody></table>
+<p class="owed">Total owed: ${money(sum.owedCents)}</p></main></body></html>`;
+  }
+
+  function fleetBlock(groupId, jobs) {
+    const sum = fleetSummary(jobs);
+    return `
+      ${sum.units.length ? `<div class="fleet-units">${sum.units.map((u) => `<span>${escapeHtml(u)}</span>`).join("")}</div>` : ""}
+      <div class="fleet-owed">
+        <span>${sum.owedCents ? `<strong>${money(sum.owedCents)} owed</strong> on ${sum.openInvoices} invoice${sum.openInvoices === 1 ? "" : "s"}` : "Nothing owed"} · ${money(sum.invoicedCents)} billed</span>
+        <button type="button" class="button button-quiet button-compact" data-statement="${escapeHtml(groupId)}">Statement</button>
+      </div>`;
+  }
+
   // ---------- Markup ----------
 
   function inspectionCard(job, locked) {
@@ -690,6 +786,7 @@
     profitFigures, qrSvg,
     normalizeReminders, remindersDue,
     customersCsv,
+    smsHref, payNowUrl, invoiceTextBody, fleetSummary, statementHtml, fleetBlock,
     inspectionCard, vehicleExtrasFields, vehicleExtrasReadout, discountFields, profitBlock,
     paymentsCard, remindersCard, boardRemindersPanel, billingFilterChips, billingPill,
     invoiceInspectionHtml, invoicePaymentsHtml, invoiceQrHtml,

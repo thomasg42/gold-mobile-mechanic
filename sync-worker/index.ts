@@ -853,6 +853,7 @@ type PortalInvoice = {
   paidCents: number;
   voided: boolean;
   inspection: PortalInspectionItem[];
+  payUrl: string;
   flatLabor: boolean;
 };
 
@@ -880,6 +881,19 @@ function portalInspectionItems(value: unknown): PortalInspectionItem[] {
         note: String(row.note || "").slice(0, 280),
       };
     });
+}
+
+/**
+ * The card link the customer may tap from their page: only a Stripe link, only
+ * while something is owed, and only when it was made for exactly that amount.
+ * A link minted before a partial payment would overcharge, so it is hidden.
+ */
+function portalPayUrl(job: Record<string, unknown>, invoice: Record<string, unknown>): string {
+  const link = job.paymentLink as Record<string, unknown> | null | undefined;
+  const url = String(link?.url || "");
+  if (!/^https:\/\/(buy|checkout)\.stripe\.com\//.test(url) || job.billingFlag === "void") return "";
+  const owed = Math.max(0, Math.round(Number(invoice.balanceDueCents ?? invoice.totalCents ?? 0) || 0) - portalPaidCents(job.payments));
+  return owed > 0 && Math.round(Number(link?.invoiceCents) || 0) === owed ? url : "";
 }
 
 /** Money received against the filed bill, net of refunds. Voided rows count for nothing. */
@@ -963,6 +977,7 @@ async function portalCustomers(env: Env): Promise<PortalCustomer[]> {
       paidCents: Math.max(0, portalPaidCents(job.payments)),
       voided: job.billingFlag === "void",
       inspection: portalInspectionItems(job.inspection),
+      payUrl: portalPayUrl(job, invoice),
       flatLabor: Boolean(invoice.flatLabor),
     });
     customers.set(id, customer);

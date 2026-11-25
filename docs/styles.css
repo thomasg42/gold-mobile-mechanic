@@ -2751,3 +2751,51 @@ button {
 .reminder-list li span { flex: 1; min-width: 160px; }
 .reminder-list li.is-done span { text-decoration: line-through; color: var(--slate); }
 .payment-form { margin-top: 8px; }
+
+/* ---------- Sign-in card (sync-auth.js) ---------- */
+.sign-in-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(16, 18, 20, 0.92);
+}
+.sign-in-card {
+  width: min(100%, 380px);
+  display: grid;
+  gap: 12px;
+  padding: 28px 22px;
+  border-radius: 18px;
+  background: var(--white);
+  color: var(--ink);
+  text-align: center;
+}
+.sign-in-card h2 { margin: 0; font-family: Georgia, serif; font-size: 26px; }
+.sign-in-card p { margin: 0; color: var(--slate); }
+.sign-in-card .field { text-align: left; }
+.sign-in-card input[type="password"] { width: 100%; min-height: 48px; font-size: 20px; letter-spacing: 0.2em; }
+.sign-in-mark {
+  justify-self: center;
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--sign-in-accent, var(--gold));
+  color: #fff;
+  font-weight: 800;
+  font-size: 24px;
+}
+.sign-in-stay { display: flex; gap: 10px; align-items: center; justify-content: center; min-height: 44px; }
+.sign-in-stay input { width: 22px; height: 22px; }
+.sign-in-error { min-height: 1.2em; color: var(--red) !important; }
+.sign-in-card .button-gold { min-height: 52px; background: var(--sign-in-accent, var(--gold)); border-color: var(--sign-in-accent, var(--gold)); }
+.sign-in-card .text-button { min-height: 44px; }
+
+/* ---------- Fleet view, text, Pay Now ---------- */
+.fleet-owed { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+.fleet-units { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.fleet-units span { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); font-size: 0.85rem; }
+.portal-pay-now { display: flex; justify-content: center; min-height: 52px; margin-top: 12px; text-decoration: none; }

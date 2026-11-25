@@ -76,7 +76,7 @@ test("the invoice document and the phone shell read the shop file", () => {
   const worker = readFileSync(`${docs}sw.js`, "utf8");
   assert.match(index, /<script src="\.\/brand\.js"><\/script>\s*<script src="\.\/sync-auth\.js">/);
   assert.match(portal, /<script src="\.\/brand\.js"><\/script>\s*<script src="\.\/portal\.js">/);
-  assert.match(worker, /gold-mobile-mechanic-v38-shop-extras/);
+  assert.match(worker, /gold-mobile-mechanic-v39-signin-fleet/);
   assert.match(worker, /"\.\/shop-extras\.js"/);
   assert.match(worker, /"\.\/brand\.js"/);
 

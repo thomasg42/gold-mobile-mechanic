@@ -2223,7 +2223,7 @@
           </header>
           ${group.aliases.length ? `<p class="customer-aliases">Also entered as ${group.aliases.map(escapeHtml).join(" · ")}</p>` : ""}
           <p class="customer-phones">${group.phones.length ? group.phones.map(escapeHtml).join(" · ") : "No number on file"}</p>
-          ${vehicles}
+          ${EXTRAS ? EXTRAS.fleetBlock(group.id, group.jobs.map((ref) => findJob(ref.id) || ref)) : vehicles}
           ${review}
           <div class="customer-jobs">${jobs}</div>
         </article>`;
@@ -2232,6 +2232,16 @@
     // Bound once, on the container. Re-binding per button after an innerHTML
     // swap is how a tap ends up firing twice.
     grid.onclick = (event) => {
+      const statementButton = event.target.closest("[data-statement]");
+      if (statementButton) {
+        const group = groups.find((item) => item.id === statementButton.dataset.statement);
+        if (!group) return;
+        const shop = window.renderInvoiceShop ? window.renderInvoiceShop() : { name: BRAND.name, accent: BRAND.invoiceAccent };
+        const html = EXTRAS.statementHtml(group.name, group.jobs.map((ref) => findJob(ref.id) || ref), shop);
+        const safe = String(group.name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "customer";
+        downloadBlob(new Blob([html], { type: "text/html" }), `statement-${safe}.html`);
+        return;
+      }
       if (event.target.closest("#exportCustomersButton")) {
         const byId = Object.fromEntries(state.jobs.map((job) => [job.id, job]));
         const csv = EXTRAS.customersCsv(groups, byId);
@@ -2478,6 +2488,7 @@
             <span class="detail-label">Customer's invoice link — send this</span>
             <code class="customer-link-url">${escapeHtml(customerPortalLink(job))}</code>
             <button class="button button-quiet button-compact" id="copyCustomerLinkButton" type="button" data-link="${escapeHtml(customerPortalLink(job))}">Copy link</button>
+            ${EXTRAS ? `<a class="button button-gold button-compact" id="textInvoiceLink" href="${escapeHtml(EXTRAS.smsHref(job.customerPhone, EXTRAS.invoiceTextBody(job, BRAND.name, customerPortalLink(job))))}">Text it to ${escapeHtml(String(job.customerName || "the customer").trim().split(/\s+/)[0])}</a>` : ""}
           </div>` : ""}
         <button class="button button-quiet unsubmit-button" data-unsubmit-invoice type="button">Unsubmit invoice</button>
       </article>`;
@@ -5774,6 +5785,12 @@
   $("cancelReceiptButton").addEventListener("click", closeReceiptDialog);
   $("backupButton").addEventListener("click", backupData);
   $("restoreButton").addEventListener("click", () => $("restoreInput").click());
+  $("signOutButton")?.addEventListener("click", () => {
+    if (!window.confirm("Sign out on this phone? Jobs saved in the cloud stay. You'll need the PIN to sign back in.")) return;
+    window.GMMAuth?.signOut();
+    window.location.reload();
+  });
+
   $("restoreInput").addEventListener("change", () => {
     const file = $("restoreInput").files?.[0];
     if (file) restoreData(file);
@@ -5817,6 +5834,9 @@
 
   async function initialize() {
     saveState();
+    // The shop's sign-in card, only when its server is locked and this phone
+    // has never signed in (or signed out).
+    if (window.GMMAuth?.signInOnOpen) await window.GMMAuth.signInOnOpen().catch(() => false);
     try {
       await syncFromCloud();
     } catch (error) {

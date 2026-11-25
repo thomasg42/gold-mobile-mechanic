@@ -228,12 +228,14 @@ test("the portal publishes inspection ratings and payments, never photos or paym
       { id: "p2", amountCents: 9999, voided: true },
       { id: "r1", kind: "refund", amountCents: 1000 }
     ],
+    paymentLink: { url: "https://buy.stripe.com/test_live", invoiceCents: 16000 },
     inspection: { items: [
       { id: "front-brake-pads", group: "Brakes", label: "Front brake pads", rating: "poor", note: "2mm left", photo: "data:image/jpeg;base64,SECRETPHOTO" },
       { id: "horn", label: "Horn", rating: "" }
     ] }
   } });
   await call("/api/jobs/GMM-0102", { method: "PUT", body: { ...base, id: "GMM-0102", billingFlag: "void",
+    paymentLink: { url: "https://buy.stripe.com/test_void", invoiceCents: 50000 },
     updatedAt: "2026-11-21T18:00:01.000Z",
     invoice: { invoiceNumber: "GMM-INV-0102", createdAt: "2026-11-21T18:00:00.000Z", totalCents: 50000, balanceDueCents: 50000 } } });
 
@@ -245,9 +247,11 @@ test("the portal publishes inspection ratings and payments, never photos or paym
   assert.equal(main.paidCents, 9000);
   assert.equal(main.discountCents, 2000);
   assert.equal(main.voided, false);
+  assert.equal(main.payUrl, "https://buy.stripe.com/test_live", "Pay Now shows when the link matches what is owed");
   assert.deepEqual(main.inspection, [{ group: "Brakes", label: "Front brake pads", rating: "poor", note: "2mm left" }]);
   assert.equal(voided.voided, true);
   assert.equal(voided.balanceDueCents, 0);
+  assert.equal(voided.payUrl, "", "a void invoice never shows Pay Now");
 
   const text = JSON.stringify(profile);
   assert.doesNotMatch(text, /SECRETPHOTO|4242|billingFlag|"payments"/);
@@ -386,4 +390,102 @@ test("an open job takes an inspection rating, a reminder and a discount that low
   doc.getElementById("reminderDateInput").value = "2026-12-01";
   doc.querySelector("[data-reminder-add]").dispatchEvent(new dom.Event("click", { bubbles: true }));
   await settle(() => puts.some((p) => (p.serviceReminders || []).some((r) => r.label === "Oil change")));
+});
+
+// ------------------------------------------- text, Pay Now, fleet, statement
+
+test("text-the-invoice opens Messages with the link written, and Pay Now only matches what is owed", () => {
+  const job = {
+    customerName: "Dana Ruiz", customerPhone: "(435) 531-0000", vehicleYear: "2019", vehicleMake: "Ford", vehicleModel: "F-250",
+    status: "invoiced", invoice: { totalCents: 20000, balanceDueCents: 20000 },
+    paymentLink: { url: "https://buy.stripe.com/test_1", invoiceCents: 20000 }
+  };
+  assert.equal(X.payNowUrl(job), "https://buy.stripe.com/test_1");
+  const body = X.invoiceTextBody(job, "Birdie's", "https://x.github.io/portal.html#customer/abc");
+  assert.match(body, /^Hi Dana, this is Birdie's\. Your invoice for the 2019 Ford F-250 is ready\./);
+  assert.match(body, /Balance due: \$200\.00\./);
+  assert.match(body, /View it here: https:\/\/x\.github\.io\/portal\.html#customer\/abc/);
+  assert.match(body, /Pay by card: https:\/\/buy\.stripe\.com\/test_1/);
+  const href = X.smsHref(job.customerPhone, body);
+  assert.match(href, /^sms:\+14355310000\?&body=Hi%20Dana/);
+  assert.match(X.smsHref("", "x"), /^sms:\?&body=x$/, "no number still opens Messages");
+
+  const partPaid = { ...job, payments: [{ id: "p", amountCents: 5000 }] };
+  assert.equal(X.payNowUrl(partPaid), "", "a link for the old amount would overcharge");
+  assert.doesNotMatch(X.invoiceTextBody(partPaid, "B", ""), /Pay by card/);
+  assert.equal(X.payNowUrl({ ...job, billingFlag: "void" }), "");
+  assert.equal(X.payNowUrl({ ...job, paymentLink: { url: "https://evil.example/pay", invoiceCents: 20000 } }), "");
+});
+
+test("fleet view lists each unit once and totals what the fleet owes; the statement prints it", () => {
+  const jobs = [
+    { id: "1", vehicleUnit: "12", vehicleMake: "Ford", vehicleModel: "F-250", status: "invoiced",
+      invoice: { invoiceNumber: "BFS-INV-1", createdAt: "2026-11-01T00:00:00Z", totalCents: 30000, balanceDueCents: 30000 },
+      payments: [{ id: "p", amountCents: 10000 }] },
+    { id: "2", vehicleUnit: "12", vehicleMake: "Ford", vehicleModel: "F-250", status: "invoiced",
+      invoice: { invoiceNumber: "BFS-INV-2", createdAt: "2026-11-10T00:00:00Z", totalCents: 5000, balanceDueCents: 5000 } },
+    { id: "3", vehicleUnit: "7", vehicleMake: "Ram", vehicleModel: "2500", status: "invoiced", billingFlag: "void",
+      invoice: { invoiceNumber: "BFS-INV-3", createdAt: "2026-11-11T00:00:00Z", totalCents: 99900, balanceDueCents: 99900 } },
+    { id: "4", vehicleUnit: "9", vehicleMake: "Chevy", vehicleModel: "Silverado", status: "in_progress" }
+  ];
+  const sum = X.fleetSummary(jobs);
+  assert.deepEqual(Array.from(sum.units), ["Unit 12 · Ford F-250", "Unit 7 · Ram 2500", "Unit 9 · Chevy Silverado"]);
+  assert.equal(sum.owedCents, 25000);
+  assert.equal(sum.openInvoices, 2);
+  assert.equal(sum.invoicedCents, 35000, "void is not billed");
+
+  const html = X.statementHtml("Acme <Logging>", jobs, { name: "Birdie's", accent: "#E8631C" });
+  assert.match(html, /Total owed: \$250\.00/);
+  assert.match(html, /BFS-INV-1[\s\S]*BFS-INV-2/, "oldest first");
+  assert.doesNotMatch(html, /BFS-INV-3/, "a void invoice is left off");
+  assert.match(html, /Acme &lt;Logging&gt;/);
+});
+
+test("the sign-in card keeps the phone signed in, or only for this session when unticked", { skip: parseHTML ? false : "linkedom is not installed" }, async () => {
+  for (const stay of [true, false]) {
+    const { window: dom } = parseHTML("<!doctype html><html><body></body></html>");
+    const local = new Map();
+    const session = new Map();
+    const store = (map) => ({ getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => map.set(k, String(v)), removeItem: (k) => map.delete(k) });
+    const context = {
+      console, setTimeout, clearTimeout, Headers, Response, JSON,
+      document: dom.document, Event: dom.Event,
+      localStorage: store(local), sessionStorage: store(session),
+      crypto: { randomUUID: () => "dev-1" },
+      SHOP_BRAND: { name: "Birdie's Fleet Service", monogram: "B", invoiceAccent: "#E8631C" },
+      fetch: async (url, options = {}) => {
+        if (String(url).endsWith("/api/health")) return new Response(JSON.stringify({ locked: true }));
+        if (String(url).endsWith("/api/pair")) {
+          return JSON.parse(options.body).pin === "4321"
+            ? new Response(JSON.stringify({ token: "tok.sig" }))
+            : new Response(JSON.stringify({ error: "Wrong PIN." }), { status: 401 });
+        }
+        return new Response("{}");
+      }
+    };
+    context.window = context;
+    vm.createContext(context);
+    vm.runInContext(readFileSync(`${DOCS}/sync-auth.js`, "utf8"), context);
+
+    const signing = context.GMMAuth.signInOnOpen();
+    const doc = dom.document;
+    const submit = async (pin) => {
+      for (let i = 0; i < 100 && !doc.getElementById("signInForm"); i += 1) await new Promise((r) => setTimeout(r, 2));
+      assert.match(doc.getElementById("signInTitle").textContent, /Birdie's Fleet Service/, "the shop's own name");
+      doc.getElementById("signInPin").value = pin;
+      // linkedom has no checkbox state; a browser reads the "checked" attribute.
+      doc.getElementById("signInStay").checked = stay;
+      doc.getElementById("signInForm").dispatchEvent(new dom.Event("submit", { cancelable: true }));
+      await new Promise((r) => setTimeout(r, 5));
+    };
+    await submit("0000");
+    assert.match(doc.getElementById("signInError")?.textContent || "", /Wrong PIN/, "a wrong PIN asks again on the same card");
+    await submit("4321");
+    assert.equal(await signing, true);
+    assert.equal(local.get("gmm-sync-token") || "", stay ? "tok.sig" : "");
+    assert.equal(session.get("gmm-sync-token") || "", stay ? "" : "tok.sig");
+    assert.equal(context.GMMAuth.isPaired(), true);
+    context.GMMAuth.signOut();
+    assert.equal(context.GMMAuth.isPaired(), false, "sign out forgets this phone");
+  }
 });

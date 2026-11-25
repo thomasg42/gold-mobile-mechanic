@@ -265,6 +265,29 @@ test("a turn that hears nothing opens the keyboard instead of asking again", {
     "a turn that came back empty must put the keyboard in front of him");
 });
 
+/**
+ * Answers the shop's sign-in card the way a thumb does: type the PIN and tap
+ * Sign in, or tap Not now. Returns how many times the card appeared.
+ */
+function answerSignIn(context, answer) {
+  let shown = 0;
+  const doc = context.document;
+  const timer = setInterval(() => {
+    const form = doc.getElementById("signInForm");
+    if (!form || form.dataset.answered) return;
+    form.dataset.answered = "1";
+    shown += 1;
+    const value = typeof answer === "function" ? answer() : answer;
+    if (value === null) {
+      doc.getElementById("signInLater").dispatchEvent(new context.Event("click", { bubbles: true }));
+    } else {
+      doc.getElementById("signInPin").value = value;
+      form.dispatchEvent(new context.Event("submit", { bubbles: true, cancelable: true }));
+    }
+  }, 2);
+  return { count: () => shown, stop: () => clearInterval(timer) };
+}
+
 test("a phone meeting a newly locked Worker pairs itself and replays the call", {
   skip: parseHTML ? false : "linkedom is not installed"
 }, async () => {
@@ -294,9 +317,10 @@ test("a phone meeting a newly locked Worker pairs itself and replays the call", 
   const { context } = boot({ clock, phrases: [], fetchImpl, spoken: [] });
   // Start UNPAIRED, the way a phone in the field is the moment the gate lands.
   context.localStorage.removeItem("gmm-sync-token");
-  context.prompt = () => "406117";
+  const card = answerSignIn(context, "406117");
 
   const response = await context.window.GMMAuth.request("/api/jobs");
+  card.stop();
   assert.equal(response.status, 200, "the call must succeed after pairing itself");
 
   assert.deepEqual(seen.map((call) => call.path), ["/api/jobs", "/api/pair", "/api/jobs"],
@@ -308,12 +332,12 @@ test("a phone meeting a newly locked Worker pairs itself and replays the call", 
 
   // A cancelled prompt must not turn into a prompt-per-queued-item.
   context.localStorage.removeItem("gmm-sync-token");
-  let prompts = 0;
-  context.prompt = () => { prompts += 1; return null; };
+  const declined = answerSignIn(context, null);
   await context.window.GMMAuth.request("/api/jobs");
   await context.window.GMMAuth.request("/api/jobs");
   await context.window.GMMAuth.request("/api/jobs");
-  assert.equal(prompts, 1, "declining once must not nag on every later sync");
+  declined.stop();
+  assert.equal(declined.count(), 1, "declining once must not nag on every later sync");
 });
 
 test("an unlocked Worker never asks for a PIN", {

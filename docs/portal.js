@@ -169,6 +169,9 @@
           <strong>${escapeHtml(money(invoice.totalCents))}</strong>
         </div>
         ${owedLines}
+        ${/^https:\/\/(buy|checkout)\.stripe\.com\//.test(String(invoice.payUrl || "")) && !invoice.voided
+          ? `<a class="button button-gold portal-pay-now" href="${escapeHtml(invoice.payUrl)}" target="_blank" rel="noopener">Pay ${escapeHtml(money(invoice.balanceDueCents))} now</a>`
+          : ""}
         ${inspectionMarkup}
         ${invoice.suggestions ? `
           <div class="portal-notes">

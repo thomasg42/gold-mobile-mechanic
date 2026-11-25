@@ -37,9 +37,19 @@
   /** Single-flight: ten queued uploads hitting 401 together must ask once. */
   let pairing = null;
 
+  // A phone signed in with "stay signed in" off keeps its token for this
+  // browser session only.
+  function sessionRead(key) {
+    try {
+      return window.sessionStorage?.getItem(key) || "";
+    } catch {
+      return "";
+    }
+  }
+
   function read(key) {
     try {
-      return window.localStorage.getItem(key) || "";
+      return window.localStorage.getItem(key) || (key === TOKEN_STORAGE ? sessionRead(key) : "");
     } catch {
       // Private-mode Safari throws on access rather than returning null.
       return "";
@@ -69,6 +79,74 @@
 
   function clear() {
     write(TOKEN_STORAGE, "");
+    try { window.sessionStorage?.removeItem(TOKEN_STORAGE); } catch { /* nothing to clear */ }
+  }
+
+  function keepToken(value, stay) {
+    if (stay) {
+      write(TOKEN_STORAGE, value);
+      return;
+    }
+    try {
+      window.sessionStorage.setItem(TOKEN_STORAGE, value);
+    } catch {
+      write(TOKEN_STORAGE, value);
+    }
+  }
+
+  /**
+   * The shop's own sign-in card, in its name and colors: PIN, "stay signed in
+   * on this phone" (on by default), Sign in. Resolves with { pin, stay } or
+   * null when closed. Falls back to the browser prompt where there is no DOM.
+   */
+  function askForPin(shopName, message = "") {
+    const doc = window.document;
+    if (!doc?.createElement || !doc.body) {
+      const pin = window.prompt(`Enter your ${shopName} PIN to sign in on this phone.`);
+      return Promise.resolve(pin === null ? null : { pin, stay: true });
+    }
+    doc.getElementById("signInOverlay")?.remove();
+    const brand = window.SHOP_BRAND || {};
+    const overlay = doc.createElement("div");
+    overlay.id = "signInOverlay";
+    overlay.className = "sign-in-overlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "signInTitle");
+    const accent = /^#[0-9a-fA-F]{6}$/.test(String(brand.invoiceAccent || "")) ? brand.invoiceAccent : "";
+    if (accent) overlay.style.setProperty("--sign-in-accent", accent);
+    const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    overlay.innerHTML = `
+      <form class="sign-in-card" id="signInForm" novalidate>
+        <span class="sign-in-mark" aria-hidden="true">${esc(String(brand.monogram || shopName.slice(0, 1)).slice(0, 2))}</span>
+        <h2 id="signInTitle">${esc(shopName)}</h2>
+        <p>Sign in to your shop.</p>
+        <label class="field"><span>Shop PIN</span>
+          <input id="signInPin" type="password" inputmode="numeric" autocomplete="current-password" required></label>
+        <label class="sign-in-stay"><input id="signInStay" type="checkbox" checked> Stay signed in on this phone</label>
+        <p class="sign-in-error" id="signInError" role="alert">${esc(message)}</p>
+        <button class="button button-gold" type="submit">Sign in</button>
+        <button class="text-button" type="button" id="signInLater">Not now</button>
+      </form>`;
+    doc.body.appendChild(overlay);
+    const input = doc.getElementById("signInPin");
+    input?.focus?.();
+    return new Promise((resolve) => {
+      const done = (value) => {
+        overlay.remove();
+        resolve(value);
+      };
+      doc.getElementById("signInForm").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const pin = String(input.value || "").trim();
+        if (!pin) {
+          doc.getElementById("signInError").textContent = "Enter the PIN.";
+          return;
+        }
+        done({ pin, stay: Boolean(doc.getElementById("signInStay").checked) });
+      });
+      doc.getElementById("signInLater").addEventListener("click", () => done(null));
+    });
   }
 
   function headers(base) {
@@ -93,31 +171,37 @@
     pairing = (async () => {
       try {
         const shopName = (window.SHOP_BRAND && window.SHOP_BRAND.name) || "Gold Mobile Mechanic";
-        const pin = window.prompt(
-          `Enter your ${shopName} PIN to pair this phone.\n\nYou only do this once on this device.`
-        );
-        if (pin === null) {
-          declined = true;
-          return false;
+        let message = "";
+        // Wrong PIN asks again on the same card instead of a dead-end alert.
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const answer = await askForPin(shopName, message);
+          if (!answer) {
+            declined = true;
+            return false;
+          }
+          const entered = String(answer.pin).trim();
+          if (!entered) return false;
+          let response;
+          try {
+            response = await fetch(`${SYNC_API}/api/pair`, {
+              method: "POST",
+              cache: "no-store",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ pin: entered, deviceId: deviceId() })
+            });
+          } catch {
+            message = "Could not reach the server. Check signal and try again.";
+            continue;
+          }
+          const body = await response.json().catch(() => null);
+          if (response.ok && body?.token) {
+            keepToken(String(body.token), answer.stay);
+            return true;
+          }
+          message = body?.error || "That PIN did not work. Try again.";
         }
-        const entered = String(pin).trim();
-        if (!entered) return false;
-
-        const response = await fetch(`${SYNC_API}/api/pair`, {
-          method: "POST",
-          cache: "no-store",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pin: entered, deviceId: deviceId() })
-        });
-        const body = await response.json().catch(() => null);
-        if (!response.ok || !body?.token) {
-          window.alert(body?.error || "That PIN did not work. Try again.");
-          return false;
-        }
-        write(TOKEN_STORAGE, String(body.token));
-        return true;
+        return false;
       } catch {
-        window.alert("Could not reach the server to pair this phone.");
         return false;
       } finally {
         pairing = null;
@@ -159,5 +243,24 @@
     return response;
   }
 
-  window.GMMAuth = { deviceId, token, isPaired, clear, headers, ensurePaired, request, SYNC_API };
+  /** Asks for the PIN on open when the shop's server is locked and this phone is not signed in. */
+  async function signInOnOpen() {
+    if (isPaired()) return true;
+    try {
+      const response = await fetch(`${SYNC_API}/api/health`, { cache: "no-store" });
+      const health = await response.json().catch(() => ({}));
+      if (health?.locked !== true) return false;
+    } catch {
+      return false;
+    }
+    return ensurePaired({ interactive: true });
+  }
+
+  /** Sign out of this phone: the next open asks for the PIN again. */
+  function signOut() {
+    clear();
+    declined = false;
+  }
+
+  window.GMMAuth = { deviceId, token, isPaired, clear, headers, ensurePaired, request, signInOnOpen, signOut, SYNC_API };
 })();

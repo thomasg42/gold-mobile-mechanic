@@ -392,6 +392,35 @@ test("an open job takes an inspection rating, a reminder and a discount that low
   await settle(() => puts.some((p) => (p.serviceReminders || []).some((r) => r.label === "Oil change")));
 });
 
+test("rating inspection items one after another never snaps a section shut", { skip: parseHTML ? false : "linkedom is not installed" }, async () => {
+  // Thomas 2026-12-18: tapping the first or second rating closed the section, so he had to reopen it for every item.
+  const job = sampleJob({ id: "GMM-0303", status: "clocked_out", invoice: undefined, manualWorkSeconds: 3600 });
+  const store = new Map([
+    ["gmm-sync-token", "test-device.signature"],
+    ["gold-mobile-mechanic-phone-v1", JSON.stringify({ jobs: [job] })]
+  ]);
+  const { dom } = boot({ store, cloud: new Map([[job.id, job]]), hash: `#job/${job.id}` });
+  const doc = dom.document;
+  await settle(() => doc.getElementById("inspectionCard"));
+  const X = dom.window.ShopExtras || globalThis.ShopExtras;
+  const groups = [...doc.querySelectorAll("[data-inspect-group]")].map((el) => el.dataset.inspectGroup);
+  assert.ok(groups.length >= 3, "several inspection sections");
+  let taps = 0;
+  for (const group of groups) {
+    const ids = [...doc.querySelectorAll(`[data-inspect-group="${group}"] [data-inspect-id]`)].map((el) => el.dataset.inspectId);
+    for (const id of ids) {
+      const section = () => doc.querySelector(`[data-inspect-group="${group}"]`);
+      assert.ok(section().hasAttribute("open"), `${group} is open before rating ${id}`);
+      doc.querySelector(`[data-inspect-id="${id}"] [data-inspect-rate="good"]`).dispatchEvent(new dom.Event("click", { bubbles: true }));
+      await settle(() => doc.querySelector(`[data-inspect-id="${id}"] .inspect-good.is-on`));
+      taps += 1;
+      const stillUnrated = doc.querySelectorAll(`[data-inspect-group="${group}"] [data-inspect-id] .inspect-pill.is-on`).length < ids.length;
+      if (stillUnrated) assert.ok(section().hasAttribute("open"), `${group} stays open after rating ${id}`);
+    }
+  }
+  assert.ok(taps >= 6, "walked the whole checklist without reopening anything");
+});
+
 // ------------------------------------------- text, Pay Now, fleet, statement
 
 test("text-the-invoice opens Messages with the link written, and Pay Now only matches what is owed", () => {

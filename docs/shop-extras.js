@@ -446,6 +446,9 @@
 
   // ---------- Markup ----------
 
+  // Which inspection sections he opened or closed by hand, per job, so a redraw keeps them.
+  const inspectGroupOpen = new Map();
+
   function inspectionCard(job, locked) {
     const inspection = normalizeInspection(job.inspection);
     const sum = inspectionSummary(inspection);
@@ -465,7 +468,12 @@
               ${item.photo ? `<button type="button" class="text-button" data-inspect-photo-clear>Remove</button>` : ""}`}
           </div>
         </div>`).join("");
-      return `<details class="inspect-group" ${rows.includes("is-on") ? "" : "open"}><summary>${escapeHtml(group)}</summary>${rows}</details>`;
+      // Stays open while anything in it is unchecked, or if he opened it himself.
+      // Rating an item never snaps the section shut mid-walkaround.
+      const groupItems = inspection.items.filter((item) => item.group === group);
+      const choice = inspectGroupOpen.get(`${job.id}|${group}`);
+      const open = choice !== undefined ? choice : groupItems.some((item) => !item.rating);
+      return `<details class="inspect-group" data-inspect-group="${escapeHtml(group)}" ${open ? "open" : ""}><summary>${escapeHtml(group)}</summary>${rows}</details>`;
     }).join("");
     return `
       <article class="content-card" id="inspectionCard">
@@ -690,6 +698,9 @@
           api.notify(added ? `Added ${added} line${added === 1 ? "" : "s"} to the estimate at $0. Price them before sending.` : "Those items are already on the estimate.");
           if (added) save();
         }
+      });
+      card.querySelectorAll("[data-inspect-group]").forEach((el) => {
+        el.addEventListener("toggle", () => inspectGroupOpen.set(`${job.id}|${el.dataset.inspectGroup}`, el.open));
       });
       card.addEventListener("change", async (event) => {
         const row = event.target.closest("[data-inspect-id]");

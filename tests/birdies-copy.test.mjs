@@ -27,11 +27,11 @@ const read = (f) => readFileSync(`${JAY}${f}`, "utf8");
 test("Jay's copy has no route to Gold's Worker or Gold's stored data", { skip: present ? false : "Jay's copy not present" }, () => {
   for (const f of files) {
     const text = read(f);
-    assert.doesNotMatch(text, /forevergoldai\.workers\.dev/, `${f} still points at Gold's Worker`);
+    assert.doesNotMatch(text, /gold-mobile-mechanic-sync/, `${f} still points at Gold's Worker`);
     assert.doesNotMatch(text, /"gold-mobile-mechanic-/, `${f} still uses a Gold storage or cache name`);
     assert.doesNotMatch(text, /"gmm-(device-id|sync-token)"/, `${f} still shares Gold's pairing token`);
   }
-  assert.match(read("sync-auth.js"), /SET-BEFORE-LAUNCH\.invalid/, "the backend is an obvious placeholder until Jay's Worker exists");
+  assert.match(read("sync-auth.js"), /https:\/\/birdies-fleet-service-sync\.(SET-BEFORE-LAUNCH\.invalid|forevergoldai\.workers\.dev)/, "Jay's backend is the placeholder or his own Worker, never Gold's");
   assert.match(read("sw.js"), /const CACHE = "birdies-fleet-service-v\d+/);
 });
 
@@ -50,7 +50,7 @@ test("Jay's copy shows Birdie's, not Gold Mobile, anywhere a customer looks", { 
 });
 
 test("Jay's copy carries the same features as Gold's app", { skip: present ? false : "Jay's copy not present" }, () => {
-  for (const f of ["shop-extras.js", "vendor/qrcode/qrcode.js", "styles.css", "voice-config.js"]) {
+  for (const f of ["shop-extras.js", "vendor/qrcode/qrcode.js", "styles.css", "visual-polish.css", "ui-labels.js", "voice-config.js"]) {
     assert.equal(readFileSync(`${JAY}${f}`, "utf8"), readFileSync(`${GOLD}${f}`, "utf8"), `${f} drifted from Gold's`);
   }
 });
@@ -126,5 +126,14 @@ test("Jay's app boots, files a payment, and never calls Gold", { skip: present &
   assert.equal(saved.jobs[0].payments.length, 1, "saved under Jay's own storage key");
   assert.ok(![...store.keys()].some((k) => k.startsWith("gold-mobile-mechanic-")), "nothing written under Gold's keys");
   assert.ok(calls.length > 0, "the app did try to sync");
-  assert.ok(calls.every((u) => u.startsWith("https://birdies-fleet-service-sync.SET-BEFORE-LAUNCH.invalid/")), `called somewhere else: ${calls.find((u) => !u.includes("birdies-fleet-service-sync"))}`);
+  assert.ok(calls.every((u) => /^https:\/\/birdies-fleet-service-sync\.(SET-BEFORE-LAUNCH\.invalid|forevergoldai\.workers\.dev)\//.test(u)), `called somewhere else: ${calls.find((u) => !u.includes("birdies-fleet-service-sync"))}`);
+});
+
+test("Jay's copy carries his logo, his colors and the email sign-in", () => {
+  const brand = read("brand.js");
+  assert.match(brand, /logo: "\.\/logo\.png"/);
+  assert.match(brand, /accent: "#E8631C"/);
+  assert.match(brand, /signInEmail: ""/, "email field shown, address not baked into public JS");
+  assert.ok(existsSync(`${JAY}logo.png`), "logo.png ships next to index.html");
+  assert.doesNotMatch(brand, /OWNER_PIN|1234/, "no password in the app");
 });

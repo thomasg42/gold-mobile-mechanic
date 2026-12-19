@@ -49,3 +49,37 @@ window.renderInvoiceShop = function renderInvoiceShop() {
     ink: hex(brand.invoiceInk, "#171717")
   };
 };
+
+/**
+ * A white-label shop can set `logo` (a file next to index.html, e.g.
+ * "./logo.png") and `theme` ({ accent, accentLight, accentDark, ink } as
+ * #rrggbb). Gold sets neither, so Gold looks exactly as it always has.
+ * Runs once at load and again whenever a page redraws its header.
+ */
+window.applyShopTheme = function applyShopTheme() {
+  const brand = window.SHOP_BRAND || {};
+  const doc = window.document;
+  if (!doc?.documentElement) return;
+  const hex = (value) => (/^#[0-9a-fA-F]{6}$/.test(String(value || "")) ? String(value) : "");
+  const theme = brand.theme || {};
+  const vars = { "--gold": theme.accent, "--gold-light": theme.accentLight, "--gold-dark": theme.accentDark, "--ink": theme.ink };
+  for (const [name, value] of Object.entries(vars)) {
+    if (hex(value)) doc.documentElement.style.setProperty(name, hex(value));
+  }
+  const logo = String(brand.logo || "");
+  if (!/^\.\/[A-Za-z0-9._-]+\.(png|jpg|jpeg|webp|svg)$/.test(logo) || !doc.querySelectorAll) return;
+  doc.querySelectorAll(".brand-mark").forEach((mark) => {
+    if (mark.querySelector("img")) return;
+    mark.classList.add("has-logo");
+    mark.innerHTML = "";
+    const img = doc.createElement("img");
+    img.src = logo;
+    img.alt = "";
+    mark.appendChild(img);
+  });
+};
+if (window.document?.readyState === "loading") {
+  window.document.addEventListener("DOMContentLoaded", () => window.applyShopTheme());
+} else {
+  window.applyShopTheme();
+}

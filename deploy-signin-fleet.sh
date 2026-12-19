@@ -18,7 +18,8 @@ cd "$(dirname "$0")"
 
 WORKER_URL="https://gold-mobile-mechanic-sync.forevergoldai.workers.dev"
 PAGES_URL="https://thomasg42.github.io/gold-mobile-mechanic"
-VERSION="v39-signin-fleet"
+VERSION="$(sed -n 's/^const CACHE = "gold-mobile-mechanic-\(.*\)";.*/\1/p' docs/sw.js)"
+[ -n "$VERSION" ] || { echo "Missing app cache version"; exit 1; }
 
 echo "==> 1/5  Preflight: GitHub must not be ahead of this copy"
 git fetch --quiet origin main
@@ -64,7 +65,7 @@ echo
 echo "==> 4/5  Ship the app to GitHub Pages"
 git add docs sync-worker/index.ts sync-worker/assistant.ts wrangler.sync.jsonc README.md \
   deploy-signin-fleet.sh tests/voice-fallback.test.mjs tests/shop-extras.test.mjs tests/birdies-copy.test.mjs tests/invoice-brand.test.mjs \
-  tests/stripe-payment-link.test.mjs
+  tests/stripe-payment-link.test.mjs tests/sync-auth.test.mjs
 git status --short
 if git diff --cached --quiet; then
   echo "     nothing new to commit (already committed on an earlier run)"

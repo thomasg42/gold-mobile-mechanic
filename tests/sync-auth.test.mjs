@@ -194,3 +194,28 @@ test("a Worker deployed without its secret fails closed, not open", async () => 
   }), env);
   assert.equal(pair.status, 503, "and pairing says so plainly rather than issuing a useless token");
 });
+
+test("a shop with OWNER_EMAIL signs in with email + password, and never says which one was wrong", async () => {
+  const worker = await loadWorker();
+  const env = { DB: makeD1(migrations()), OWNER_PIN: "pass-word", OWNER_EMAIL: "Owner@Example.com" };
+  const pair = (body) => worker.fetch(new Request("https://sync.example.com/api/pair", {
+    method: "POST",
+    headers: { Origin: ORIGIN, "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  }), env);
+
+  const health = await (await worker.fetch(new Request("https://sync.example.com/api/health", { headers: { Origin: ORIGIN } }), env)).json();
+  assert.equal(health.signIn, "email");
+
+  const noEmail = await pair({ pin: "pass-word", deviceId: "phone-a" });
+  assert.equal(noEmail.status, 401, "the password alone is not enough");
+  const wrongEmail = await pair({ pin: "pass-word", email: "someone@else.com", deviceId: "phone-a" });
+  const wrongPass = await pair({ pin: "nope", email: "owner@example.com", deviceId: "phone-a" });
+  assert.equal(wrongEmail.status, 401);
+  assert.equal(wrongPass.status, 401);
+  assert.equal((await wrongEmail.json()).error, (await wrongPass.json()).error, "same answer either way");
+
+  const good = await pair({ pin: "pass-word", email: "  owner@EXAMPLE.com ", deviceId: "phone-a" });
+  assert.equal(good.status, 200, "email is matched without case or spaces");
+  assert.ok((await good.json()).token);
+});

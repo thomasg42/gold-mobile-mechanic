@@ -113,16 +113,24 @@
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
     overlay.setAttribute("aria-labelledby", "signInTitle");
+    // A shop that signs in with email sets `signInEmail` in brand.js; its Worker
+    // checks OWNER_EMAIL alongside the password. Gold keeps the PIN card.
+    const emailLogin = typeof brand.signInEmail === "string";
+    const logo = /^\.\/[A-Za-z0-9._-]+\.(png|jpg|jpeg|webp|svg)$/.test(String(brand.logo || "")) ? String(brand.logo) : "";
     const accent = /^#[0-9a-fA-F]{6}$/.test(String(brand.invoiceAccent || "")) ? brand.invoiceAccent : "";
     if (accent) overlay.style.setProperty("--sign-in-accent", accent);
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
     overlay.innerHTML = `
       <form class="sign-in-card" id="signInForm" novalidate>
-        <span class="sign-in-mark" aria-hidden="true">${esc(String(brand.monogram || shopName.slice(0, 1)).slice(0, 2))}</span>
+        ${logo
+          ? `<span class="sign-in-mark has-logo" aria-hidden="true"><img src="${esc(logo)}" alt=""></span>`
+          : `<span class="sign-in-mark" aria-hidden="true">${esc(String(brand.monogram || shopName.slice(0, 1)).slice(0, 2))}</span>`}
         <h2 id="signInTitle">${esc(shopName)}</h2>
         <p>Sign in to your shop.</p>
-        <label class="field"><span>Shop PIN</span>
-          <input id="signInPin" type="password" inputmode="numeric" autocomplete="current-password" required></label>
+        ${emailLogin ? `<label class="field"><span>Email</span>
+          <input id="signInEmail" type="email" autocomplete="username" autocapitalize="off" spellcheck="false" value="${esc(brand.signInEmail)}" required></label>` : ""}
+        <label class="field"><span>${emailLogin ? "Password" : "Shop PIN"}</span>
+          <input id="signInPin" type="password" ${emailLogin ? "" : 'inputmode="numeric" '}autocomplete="current-password" required></label>
         <label class="sign-in-stay"><input id="signInStay" type="checkbox" checked> Stay signed in on this phone</label>
         <p class="sign-in-error" id="signInError" role="alert">${esc(message)}</p>
         <button class="button button-gold" type="submit">Sign in</button>
@@ -130,7 +138,8 @@
       </form>`;
     doc.body.appendChild(overlay);
     const input = doc.getElementById("signInPin");
-    input?.focus?.();
+    const emailInput = doc.getElementById("signInEmail");
+    (emailInput && !emailInput.value ? emailInput : input)?.focus?.();
     return new Promise((resolve) => {
       const done = (value) => {
         overlay.remove();
@@ -139,11 +148,16 @@
       doc.getElementById("signInForm").addEventListener("submit", (event) => {
         event.preventDefault();
         const pin = String(input.value || "").trim();
-        if (!pin) {
-          doc.getElementById("signInError").textContent = "Enter the PIN.";
+        const email = emailInput ? String(emailInput.value || "").trim() : "";
+        if (emailInput && !email) {
+          doc.getElementById("signInError").textContent = "Enter your email.";
           return;
         }
-        done({ pin, stay: Boolean(doc.getElementById("signInStay").checked) });
+        if (!pin) {
+          doc.getElementById("signInError").textContent = emailInput ? "Enter your password." : "Enter the PIN.";
+          return;
+        }
+        done({ pin, email, stay: Boolean(doc.getElementById("signInStay").checked) });
       });
       doc.getElementById("signInLater").addEventListener("click", () => done(null));
     });
@@ -187,7 +201,7 @@
               method: "POST",
               cache: "no-store",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ pin: entered, deviceId: deviceId() })
+              body: JSON.stringify(answer.email ? { pin: entered, email: answer.email, deviceId: deviceId() } : { pin: entered, deviceId: deviceId() })
             });
           } catch {
             message = "Could not reach the server. Check signal and try again.";

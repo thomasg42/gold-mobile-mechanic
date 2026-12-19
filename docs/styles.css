@@ -2799,3 +2799,9 @@ button {
 .fleet-units { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .fleet-units span { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); font-size: 0.85rem; }
 .portal-pay-now { display: flex; justify-content: center; min-height: 52px; margin-top: 12px; text-decoration: none; }
+
+/* White-label logo in the header mark and the sign-in card (brand.js `logo`). */
+.brand-mark.has-logo::after { display: none; }
+.brand-mark.has-logo img,
+.sign-in-mark img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+.sign-in-mark.has-logo { width: 96px; height: 96px; background: transparent; overflow: hidden; }

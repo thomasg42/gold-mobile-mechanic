@@ -1,8 +1,10 @@
-const CACHE = "gold-mobile-mechanic-v39-signin-fleet";
+const CACHE = "gold-mobile-mechanic-v41-signin-fleet";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css",
+  "./visual-polish.css",
+  "./ui-labels.js",
   "./brand.js",
   "./app.js",
   "./shop-extras.js",

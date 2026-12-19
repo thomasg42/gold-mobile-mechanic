@@ -17,6 +17,8 @@ interface Env extends AssistantEnv {
    * which is the exact failure this gate exists to undo.
    */
   OWNER_PIN?: string;
+  /** Set on a shop that signs in with email + password (Jay's). Gold leaves it unset: PIN only. */
+  OWNER_EMAIL?: string;
   /**
    * Set with `wrangler secret put ELEVENLABS_API_KEY --config wrangler.sync.jsonc`.
    * When absent the voice routes return 503 and the phone falls back to the
@@ -232,9 +234,9 @@ async function pairDevice(request: Request, env: Env): Promise<Response> {
     return json(request, { error: "Too many pairing attempts. Try again later." }, 429);
   }
 
-  let payload: { pin?: unknown; deviceId?: unknown };
+  let payload: { pin?: unknown; email?: unknown; deviceId?: unknown };
   try {
-    payload = (await request.json()) as { pin?: unknown; deviceId?: unknown };
+    payload = (await request.json()) as { pin?: unknown; email?: unknown; deviceId?: unknown };
   } catch {
     return json(request, { error: "Bad request." }, 400);
   }
@@ -245,7 +247,16 @@ async function pairDevice(request: Request, env: Env): Promise<Response> {
   if (!deviceId || deviceId.length > 100 || !/^[A-Za-z0-9-]+$/.test(deviceId)) {
     return json(request, { error: "Bad request." }, 400);
   }
-  if (!constantTimeEqual(String(payload?.pin ?? ""), env.OWNER_PIN)) {
+  const ownerEmail = String(env.OWNER_EMAIL || "").trim().toLowerCase();
+  if (ownerEmail) {
+    // Both are checked before answering, and the answer never says which one
+    // was wrong, so the form cannot be used to confirm an email.
+    const emailOk = constantTimeEqual(String(payload?.email ?? "").trim().toLowerCase(), ownerEmail);
+    const passwordOk = constantTimeEqual(String(payload?.pin ?? ""), env.OWNER_PIN);
+    if (!emailOk || !passwordOk) {
+      return json(request, { error: "That email or password did not work." }, 401);
+    }
+  } else if (!constantTimeEqual(String(payload?.pin ?? ""), env.OWNER_PIN)) {
     return json(request, { error: "That PIN did not work." }, 401);
   }
 
@@ -1732,6 +1743,7 @@ export default {
         // Not a secret, and the fastest way to catch a deploy that shipped the
         // code without the secret it depends on.
         locked: Boolean(env.OWNER_PIN),
+        signIn: env.OWNER_EMAIL ? "email" : "pin",
         // Reports the key is SET, not that Stripe accepts it — the first real
         // link is the test of that.
         cardPayments: Boolean(env.STRIPE_SECRET_KEY),

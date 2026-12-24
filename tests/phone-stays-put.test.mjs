@@ -391,7 +391,7 @@ test("a phone with nothing saved yet (new, or Safari cleared it) says the jobs a
   await settle(() => /No work orders yet/.test(empty.doc.getElementById("jobGrid").textContent), "the first-job message");
 });
 
-test("taps never zoom the page and the sticky top bar costs nothing to scroll", () => {
+test("taps never zoom the page, the sticky top bar costs nothing to scroll, steppers have room on a phone, and a toast never eats a tap", () => {
   const read = (file) => readFileSync(`${DOCS}/${file}`, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const styles = read("styles.css");
   const all = ["styles.css", "visual-polish.css", "job-flow.css"].map(read).join("\n");
@@ -411,6 +411,13 @@ test("taps never zoom the page and the sticky top bar costs nothing to scroll", 
   assert.ok(topbar, "the top bar rule");
   assert.doesNotMatch(all.match(/\.topbar\s*\{[^}]*\}/g).join(""), /backdrop-filter/, "no live blur behind the sticky bar");
   assert.doesNotMatch(topbar, /background:\s*rgba\(/, "a solid bar, so dropping the blur shows nothing new");
+  // A stepper (− box +) takes the whole row on a phone. In half a row its box
+  // was about 20px at 390px: the hours were cut off, and a part's cost box
+  // sat under its own + button (browser test, 2026-12-24).
+  const phoneRow = /@media\s*\(max-width:\s*(\d+)px\)\s*\{\s*\.estimate-line-edit \.line-hours,\s*\.estimate-line-edit \.line-cost\s*\{\s*grid-column:\s*1\s*\/\s*-1;?\s*\}/.exec(read("job-flow.css"));
+  assert.ok(phoneRow && Number(phoneRow[1]) >= 600, "on a phone each stepper on an estimate line takes the whole row");
+  // A toast only holds text, so a tap on it goes through to the box underneath.
+  assert.match(bodyOf(".toast"), /pointer-events:\s*none/, "a toast never catches a tap meant for the box under it");
   // iPhone zooms into any box under 16px when it is tapped.
   for (const rule of rules) {
     const boxes = rule.selectors.filter((s) => /^(input|select|textarea)\b/.test(s.split(/[\s>+~]+/).pop()));

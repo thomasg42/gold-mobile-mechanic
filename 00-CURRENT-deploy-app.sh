@@ -1,22 +1,17 @@
 #!/usr/bin/env bash
 #
-# Ships v45 (2026-12-23 eval fixes) for Gold Mobile Mechanic:
-#   With the phone keyboard up, the field he is typing in now lands below the
-#   top bar AND the open tab's riding header (v44 counted only the bar), and
-#   a jump to a card ("Edit details") stops below both. "All clients" goes
-#   back to the same spot in the client list, on that client. Adds the eval's new
-#   checks: the phone tap-through (every tab, pick, stepper, chip, home tab,
-#   wizard choice), hostile AI output (Worker, phone, paper, portal), and the
-#   browser tap-through updated for the v44 tabs.
-#   Smooth on the phone (Thomas, same day): typed work saves the moment iOS
-#   takes the app off the screen, and the next open comes back on the same
-#   job, tab, scroll and half-typed boxes (New Job wizard step too). The
-#   phone's own copy draws first, so a weak signal never blanks the job list
-#   or stalls + New job; a late cloud copy neither wipes his typing nor gets
-#   overwritten by an old screen. No double-tap zoom, no sideways text
-#   inflation, no live blur behind the sticky bar.
-# The previous release script (v44, run 2026-12-23 19:40) is kept as
-# previous-2026-12-23-v44-deploy-app.sh.
+# Ships v46 (2026-12-24) for Gold Mobile Mechanic:
+#   On a phone, each stepper on an estimate line (labor hours, a part's cost)
+#   takes the whole row. In half a row its box was about 20px wide at 390px:
+#   the hours were cut off, and a part's cost box slid under its own + button,
+#   so a tap on the cost added $5. Toasts ("Auto saved") no longer catch taps
+#   meant for the box underneath. Found by the browser test's first real runs
+#   on Thomas's Mac; that test now measures every box on a line, and its two
+#   older flows were fixed for the v44 screens. Step 5 reads each live file
+#   whole (serves), because `curl | grep -q` under pipefail false-failed the
+#   v45 wait.
+# The previous release script (v45, run 2026-12-23 22:55) is kept as
+# previous-2026-12-23-v45-deploy-app.sh.
 #
 # Run from YOUR terminal (Claude Code has no wrangler or git push access).
 # ORDER: preflight -> tests -> Worker (only if its code changed) -> app.
@@ -72,11 +67,9 @@ done
 echo
 echo "==> 4/5  Ship the app to GitHub Pages"
 files=(
-  docs/app.js docs/job-flow.css docs/styles.css docs/sw.js
-  tests/invoice-brand.test.mjs tests/tap-through-phone.test.mjs tests/ai-hostile-output.test.mjs
-  tests/phone-stays-put.test.mjs
-  tests/tap-through.browser.mjs tools/check-ai-hours.mjs README.md
-  00-CURRENT-deploy-app.sh previous-2026-12-23-v44-deploy-app.sh
+  docs/job-flow.css docs/sw.js
+  tests/invoice-brand.test.mjs tests/phone-stays-put.test.mjs tests/tap-through.browser.mjs README.md
+  00-CURRENT-deploy-app.sh previous-2026-12-23-v45-deploy-app.sh
 )
 git add -- "${files[@]}"
 git diff --cached --check
@@ -85,36 +78,21 @@ if git diff --cached --quiet; then
   echo "     nothing new to commit (already committed on an earlier run)"
 else
   git commit -q -F - <<'MSG'
-Keyboard clear of the riding header; app stays put on the phone (v45)
+Steppers get the whole row on a phone; toasts never catch a tap (v46)
 
-With the phone keyboard up, the field being typed in now scrolls clear of
-the top bar and the open tab's sticky header; v44 counted only the bar, so
-a field could sit under the header. A jump to a card stops below both
-(scroll-padding-top from the measured bar plus the header). "All clients"
-returns to the same spot in a long client list, on the client he opened,
-as Back already did on the job cards.
+On a phone, the labor hours and part cost steppers on an estimate line sat
+in half a row, which left the box about 20px wide at 390px: the hours were
+cut off, and a part's cost box slid under its own + button, so tapping the
+cost added $5 instead of opening the box. Each stepper now takes the whole
+row below 720px, with slimmer padding inside the box. The "Auto saved" toast
+(3.6 s after every save) no longer catches taps meant for the box under it.
 
-New checks from the 2026-12-23 eval: a phone tap-through of every tab,
-inspection pick, stepper, rate chip, home tab and wizard choice (no
-redraws, drafts kept, one save per tap), proven to fail on six planted
-bugs; hostile AI output (extra labor money, runaway and Infinity numbers,
-oversize lists, markup in every text field) checked through the Worker,
-the work order, the paper and the customer portal, proven on seven
-planted bugs; and the browser tap-through updated for the v44 tabs.
-
-Smooth on the phone: typed work is saved the moment iOS takes the app off
-the screen (visibilitychange/pagehide), and the screen is noted: job, open
-tab, scroll, open panels, half-typed payment, reminder and time-sheet boxes,
-and the New Job wizard step. The next open, even a home-screen app starting
-over at its first page, comes back there. The phone's own copy is drawn
-before the cloud answers, so a weak signal never blanks the job list, and
-+ New job opens on the tap. A cloud sync saves the open page first only when
-he typed since it was drawn, and redraws a page whose job the cloud
-replaced, so neither his typing nor another phone's change is lost. An
-empty phone says its jobs are on the way instead of "none". No double-tap
-zoom (touch-action), no sideways text inflation, and a solid top bar
-without a per-frame blur. Ten new tests (nine on the phone harness, one
-on the CSS), proven on nineteen planted bugs, and four browser flows.
+Found by the browser tap-through's first real runs (Chrome, phone layout).
+The estimate flow now measures every box on a line and checks that a tap on
+its middle lands on it; its estimate and clients flows were fixed for the
+v44 Estimate | Invoice switch and the client grouping. The CSS test guards
+both rules. The deploy wait reads each live file whole, because
+`curl | grep -q` under pipefail failed on a large file that was live.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 MSG
@@ -123,11 +101,19 @@ git push --quiet origin main
 
 echo
 echo "==> 5/5  Wait for Pages to serve $VERSION"
+# serves FILE TEXT: the live FILE contains TEXT. It reads the whole file before
+# matching. Never write `curl ... | grep -q` here: grep -q quits at the first
+# match, curl's next write fails (exit 23), and pipefail turns a live page into
+# ten minutes of "not serving yet" (v45 deploy, 2026-12-23, on styles.css).
+serves() {
+  local body
+  body="$(curl -s "$PAGES_URL/$1?nocache=$RANDOM")" || return 1
+  [[ "$body" == *"$2"* ]]
+}
 for attempt in $(seq 1 40); do
-  if curl -s "$PAGES_URL/sw.js?nocache=$RANDOM" | grep -q "$VERSION" \
-     && curl -s "$PAGES_URL/job-flow.css?nocache=$RANDOM" | grep -q "scroll-padding-top" \
-     && curl -s "$PAGES_URL/styles.css?nocache=$RANDOM" | grep -q "touch-action: manipulation" \
-     && curl -s "$PAGES_URL/app.js?nocache=$RANDOM" | grep -q "gold-mobile-mechanic-screen-v1"; then
+  if serves sw.js "$VERSION" \
+     && serves job-flow.css ".estimate-line-edit .line-cost" \
+     && serves job-flow.css "102px)); pointer-events: none"; then
     echo "LIVE: $PAGES_URL/ ($VERSION)"
     exit 0
   fi

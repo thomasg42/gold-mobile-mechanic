@@ -391,7 +391,9 @@ replaces the AI's own lines and keeps every line typed by hand).
   the shop's labor % (gear) times the job's rate, and a part line per part and
   consumable at the high side of the AI's range plus the shop's parts markup
   (gear). No range came back: $0, for him to price. Hours and part costs step
-  up and down; what the shop makes shows to the owner only.
+  up and down; what the shop makes shows to the owner only. On a phone each
+  stepper takes the whole row (v46), so the number stays readable and a
+  part's cost box never sits under its own + button.
 - **It is an AI estimate, never book time.** Every AI line is tagged
   "AI estimate — verify"; the estimate will not send until every line is
   priced; sending with AI lines asks "Did you check them?" first. The model

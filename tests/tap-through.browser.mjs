@@ -7,6 +7,12 @@
 // Updated 2026-12-23 for the v44 tabs, home 1-2-3 and the v45 fixes, then the
 // smoothness flows: put away and back, a weak signal, a steady top bar, 16px
 // boxes, no double-tap zoom and no layout shift nobody asked for.
+// First real run 2026-12-24 (Thomas's Mac): 16/18, both failures in the test.
+// The estimate flow now switches the Document tab to Estimate first, and the
+// eight test customers have eight different names. Second run: a part's cost
+// box sat under its own + button and the "Auto saved" toast caught taps (a
+// real phone bug, fixed in v46). The estimate flow now measures every box on
+// a line and what is on top of its middle. Run it with WIDTH=320 too.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -25,8 +31,11 @@ function loadPlaywright() {
 const { chromium } = loadPlaywright();
 const docs = resolve(process.env.TEST_DOCS || fileURLToPath(new URL("../docs", import.meta.url)));
 const date = "2026-12-10T16:00:00Z";
+// Eight different people. "Shop Test 1" and "Shop Test 2" would be ONE client:
+// the app drops one-letter name parts, so a middle initial never splits a person.
+const NAMES = ["Ava Larsen","Ben Ortiz","Cara Nguyen","Dan Price","Eli Moss","Faye Kim","Gus Hale","Hal Reed"];
 const jobs = Array.from({length:8}, (_, i) => ({
-  id:"GMM-100"+i, customerName:"Shop Test "+i, customerPhone:"40655500"+i+"0", vehicleMake:"Ford", vehicleModel:"Pickup "+i,
+  id:"GMM-100"+i, customerName:NAMES[i], customerPhone:"40655500"+i+"0", vehicleMake:"Ford", vehicleModel:"Pickup "+i,
   createdAt:date, updatedAt:date, laborRateCents:10000, status:i===0?"clocked_out":"invoiced",
   archived: i===7, timeEntries:[], receipts:[], materials:[], eventHistory:[],
   invoice:i ? {invoiceNumber:"TEST-"+i, createdAt:i===2?date:"2026-12-18T15:00:00Z",
@@ -119,13 +128,30 @@ function flow(name,hash,run){
 
 flow("estimate — all line types, fields, extras and removals preserve the next card's draft",0,async({page,l,tap,value,record,openTab,openExtras})=>{
   await openTab("document");
+  // Job 0 was billed off the clock, so the Document tab opens on Invoice and
+  // its estimate sits folded under "Deposit". Build it the way a mechanic
+  // would: tap Estimate, then confirm the switch.
+  await tap('[data-doc-mode="estimate"]',false);
+  await tap("#docSwitchConfirm",false);
+  await l('[data-add-line="labor"]').waitFor();
+  assert.equal(await l('[data-doc-mode="estimate"]').getAttribute("aria-pressed"),"true");
   await l("#reminderLabelInput").fill("Leave this unfinished");
   const lines=l("[data-estimate-line]");
+  // Every box on a line is wide enough to read, and a tap on its middle lands
+  // on it, never on a + button or a toast (v46: in half a row the hours box
+  // was ~20px and a part's cost box slid under its own +).
+  const crowded=()=>page.evaluate(()=>[...document.querySelectorAll("#estimateCard [data-estimate-line] input")].map(e=>{
+    e.scrollIntoView({block:"center",behavior:"instant"});
+    const r=e.getBoundingClientRect(), hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+    return r.width>=44&&hit===e ? null : [e.dataset.lineField,Math.round(r.width),hit&&(hit.getAttribute("aria-label")||hit.className||hit.tagName)];
+  }).filter(Boolean));
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.getElementById("toast")).pointerEvents),"none","a toast never catches a tap");
   for(const [i,kind] of ["labor","part","fee"].entries()){
     if(kind==="fee") await openExtras();
     await tap('[data-add-line="'+kind+'"]');
     assert.equal(await lines.count(),i+1);
     assert.equal(await value("#reminderLabelInput"),"Leave this unfinished");
+    assert.deepEqual(await crowded(),[],kind+": a box on the line is too narrow to read, or something covers its middle");
     // Description, then hours or qty, then rate, his cost or price each.
     const inputs=lines.nth(i).locator("input");
     for(const [n,v] of [kind,"2","13.50"].entries()){

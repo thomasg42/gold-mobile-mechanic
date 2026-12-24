@@ -113,6 +113,9 @@ html { scroll-padding-top: calc(var(--topbar-h, 76px) + 72px); }
 .stepper { display: grid; grid-template-columns: 48px minmax(0, 1fr) 48px; gap: 6px; align-items: center; }
 .stepper input { min-width: 0; text-align: center; }
 .stepper .money-input { min-width: 0; }
+/* Room for the number: slimmer side padding inside a stepper's box. */
+.field .stepper input { padding-left: 6px; padding-right: 6px; }
+.stepper .money-input b { padding-left: 8px; }
 .step-button {
   min-height: 48px;
   border: 1px solid var(--line);
@@ -124,6 +127,14 @@ html { scroll-padding-top: calc(var(--topbar-h, 76px) + 72px); }
   cursor: pointer;
 }
 .line-math { grid-column: 1 / -1; margin: 0; color: var(--slate); font-size: 13px; }
+/* A stepper (− box +) takes the whole row on a phone. In half a row its box
+   was about 20px wide at 390px: the hours number was cut off, and a part's
+   cost box slid under its own + button, so a tap on the cost added $5
+   (browser test on Thomas's Mac, 2026-12-24). */
+@media (max-width: 720px) {
+  .estimate-line-edit .line-hours,
+  .estimate-line-edit .line-cost { grid-column: 1 / -1; }
+}
 .estimate-pricing { display: grid; gap: 8px; margin: 12px 0; }
 .rate-chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .rate-chip {
@@ -195,8 +206,10 @@ html { scroll-padding-top: calc(var(--topbar-h, 76px) + 72px); }
 .fab-gear { bottom: calc(16px + env(safe-area-inset-bottom)); }
 .fab-top { bottom: calc(82px + env(safe-area-inset-bottom)); }
 .fab:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
-/* Toasts sit left of the round buttons instead of on top of them. */
-.toast { right: 84px; max-width: min(360px, calc(100% - 102px)); }
+/* Toasts sit left of the round buttons instead of on top of them, and a tap
+   goes straight through one to the box underneath. A toast only ever holds
+   text, and "Auto saved" shows for 3.6 s after every save. */
+.toast { right: 84px; max-width: min(360px, calc(100% - 102px)); pointer-events: none; }
 
 /* ---------- Settings sheet ---------- */
 .settings-block { margin: 14px 0; }

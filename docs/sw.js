@@ -1,4 +1,4 @@
-const CACHE = "gold-mobile-mechanic-v45-keyboard-clear";
+const CACHE = "gold-mobile-mechanic-v46-stepper-room";
 const APP_SHELL = [
   "./",
   "./index.html",

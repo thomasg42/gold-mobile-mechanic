@@ -341,9 +341,19 @@ test("a filed invoice records a partial payment, then paid in full, and the boar
   assert.match(doc.getElementById("paymentsCard").textContent, /\$200\.00 owed/);
 
   doc.getElementById("paymentAmountInput").value = "50";
+  doc.getElementById("paymentNoteInput").value = "keep this until recorded";
+  doc.getElementById("reminderLabelInput").value = "next visit";
+  const old = doc.getElementById("paymentsCard");
+  doc.getElementById("termsSelect").dispatchEvent(new dom.Event("change", { bubbles: true }));
+  await settle(() => doc.getElementById("paymentsCard") !== old);
+  assert.equal(doc.getElementById("paymentAmountInput").value, "50");
+  assert.equal(doc.getElementById("paymentNoteInput").value, "keep this until recorded");
   doc.querySelector('[data-payment-add="payment"]').dispatchEvent(new dom.Event("click", { bubbles: true }));
   await settle(() => /\$150\.00 owed/.test(doc.getElementById("paymentsCard")?.textContent || ""));
   assert.match(doc.getElementById("paymentsCard").textContent, /Part paid/);
+  assert.equal(doc.getElementById("paymentAmountInput").value, "");
+  assert.equal(doc.getElementById("paymentNoteInput").value, "");
+  assert.equal(doc.getElementById("reminderLabelInput").value, "next visit");
 
   doc.querySelector("[data-payment-mark-paid]").dispatchEvent(new dom.Event("click", { bubbles: true }));
   await settle(() => /\$0\.00 owed/.test(doc.getElementById("paymentsCard")?.textContent || ""));

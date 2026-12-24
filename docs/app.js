@@ -54,6 +54,18 @@
   const EXTRAS = window.ShopExtras || null;
   const extra = (name, ...args) => (EXTRAS && typeof EXTRAS[name] === "function" ? EXTRAS[name](...args) : "");
 
+  // The gear's pricing settings, the guided New Job steps, inspection
+  // recommendations and the Estimate ⇄ Invoice switch live in
+  // docs/job-flow.js. Optional like EXTRAS: without it the work order still
+  // renders, minus those controls.
+  const FLOW = window.JobFlow || null;
+  const SHOP_SETTINGS_STORAGE = "gold-mobile-mechanic-shop-settings-v1";
+  const PAYMENT_URL_KEY = "gold-mobile-mechanic-payment-account-url";
+  // Where Birdie's copy kept the payment link before the two apps shared
+  // code ("bfs-payment-account-url"). Built from this brand's own prefix so
+  // one shop never picks up a link another shop saved on the same phone.
+  const PAYMENT_URL_LEGACY_KEY = `${String(BRAND.idPrefix || "shop").toLowerCase()}-payment-account-url`;
+
   function applyBrandChrome() {
     const brandButton = document.querySelector(".brand");
     if (brandButton) {
@@ -91,6 +103,12 @@
   const toastElement = $("toast");
 
   let selectedJobId = null;
+  let boardReturn = null;
+  let renderVersion = 0;
+  // Pending forms are private to this tab and work order. Never put a payment
+  // into the ledger just because the user switched cards or pressed Back.
+  const workOrderDrafts = new Map();
+  const jobVersions = new WeakMap();
   let receiptJobId = null;
   let receiptPreviewUrl = null;
   let pendingCapture = null;
@@ -403,6 +421,7 @@
   }
 
   function queueJobSync(job) {
+    jobVersions.set(job, (jobVersions.get(job) || 0) + 1);
     job.updatedAt = new Date().toISOString();
     const ids = new Set(pendingJobIds());
     ids.add(job.id);
@@ -505,7 +524,7 @@
           let deleteIds = pendingDeletes();
           for (const id of deleteIds) {
             await cloudFetch(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
-            deleteIds = deleteIds.filter((value) => value !== id);
+            deleteIds = pendingDeletes().filter((value) => value !== id);
             writeStorageArray(PENDING_DELETES_STORAGE, deleteIds);
           }
 
@@ -519,6 +538,7 @@
           for (const id of jobIds) {
             const job = findJob(id);
             if (!job) continue;
+            const version = jobVersions.get(job);
             const response = await cloudFetch(`/api/jobs/${encodeURIComponent(id)}`, {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
@@ -530,12 +550,15 @@
             // tap each and can easily land inside that window, so a stale echo
             // must never be allowed to undo them.
             const local = findJob(id);
+            // A newer save (even within the same millisecond) still needs
+            // its own PUT. Do not remove it or other jobs from the live queue.
+            if (local !== job || jobVersions.get(job) !== version) continue;
             const localTime = Date.parse(String(local?.updatedAt || 0));
             const remoteTime = Date.parse(String(payload.job?.updatedAt || 0));
             if (!Number.isFinite(localTime) || !Number.isFinite(remoteTime) || remoteTime >= localTime) {
               replaceJob(payload.job);
             }
-            jobIds = jobIds.filter((value) => value !== id);
+            jobIds = pendingJobIds().filter((value) => value !== id);
             writeStorageArray(PENDING_JOBS_STORAGE, jobIds);
             saveState();
           }
@@ -553,7 +576,7 @@
                 }
               );
             }
-            receipts = receipts.filter(
+            receipts = pendingReceipts().filter(
               (value) => value.jobId !== item.jobId || value.receiptId !== item.receiptId
             );
             writeStorageArray(PENDING_RECEIPTS_STORAGE, receipts);
@@ -848,7 +871,11 @@
       totalCents,
       depositCents,
       balanceDueCents: Math.max(0, totalCents - depositCents),
-      difficultyLevel: String(job.difficultyLevel || "Standard")
+      difficultyLevel: String(job.difficultyLevel || "Standard"),
+      // Re-drafting after an edit keeps the header and fine print the bill
+      // was filed with (upsertInvoice snapshots them from the gear).
+      ...(typeof job.invoice?.finePrint === "string" ? { finePrint: job.invoice.finePrint } : {}),
+      ...(typeof job.invoice?.docHeader === "string" ? { docHeader: job.invoice.docHeader } : {})
     };
   }
 
@@ -867,14 +894,14 @@
 
   function jobReadyForInvoice(job) {
     if (!Number(job.laborRateCents || 0)) {
-      return "Enter the hourly labor rate before Finish Project.";
+      return "Enter the hourly labor rate before Finish invoice.";
     }
     for (const receipt of job.receipts || []) {
-      if (!String(receipt.vendor || "").trim()) return "Every receipt needs a vendor before Finish Project.";
+      if (!String(receipt.vendor || "").trim()) return "Every receipt needs a vendor before Finish invoice.";
       if (!String(receipt.receiptParts || receipt.orderId || "").trim()) {
-        return "Every receipt needs receipt parts before Finish Project.";
+        return "Every receipt needs receipt parts before Finish invoice.";
       }
-      if (!Number(receipt.amountCents || 0)) return "Every receipt needs a total amount before Finish Project.";
+      if (!Number(receipt.amountCents || 0)) return "Every receipt needs a total amount before Finish invoice.";
     }
     return "";
   }
@@ -913,8 +940,8 @@
     // The workflow step still owed, kept apart from missing data so she doesn't
     // report "clock out" as if it were a blank field.
     let nextStep = "";
-    if (job.status === "in_progress") nextStep = "He's still on the clock — Finish Project closes the timer and files it.";
-    else if (job.status === "clocked_out") nextStep = "Clocked out — Finish Project files the invoice.";
+    if (job.status === "in_progress") nextStep = "He's still on the clock — Finish invoice closes the timer and files it.";
+    else if (job.status === "clocked_out") nextStep = "Clocked out — Finish invoice files the invoice.";
     else if (job.status === "draft") nextStep = "Not clocked in yet, so there's no billable time on it.";
     else if (job.status === "completed") nextStep = "Timer's closed — Create & share invoice files it.";
     else if (job.status === "invoiced") nextStep = "Already filed. Unsubmit it first to change anything.";
@@ -989,6 +1016,13 @@
   function upsertInvoice(job) {
     job.receiptReview = true;
     job.invoice = invoiceDraft(job);
+    // The header and fine print it was filed with, so a later edit in the
+    // gear never rewrites a bill the customer already has.
+    const settings = shopSettings();
+    if (settings) {
+      job.invoice.finePrint = String(settings.invoiceFinePrint || "").trim() ? settings.invoiceFinePrint : settings.finePrint;
+      job.invoice.docHeader = settings.docHeader;
+    }
     job.status = "invoiced";
     queueJobSync(job);
     return job.invoice;
@@ -1043,7 +1077,7 @@
     logClockEvent(job, "clock_out", now);
     queueJobSync(job);
     renderJob();
-    notify("Invoice reopened. Fix anything, then Finish Project to file it again.");
+    notify("Invoice reopened. Fix anything, then Finish invoice to file it again.");
   }
 
   // ------------------------------------------------------------ estimates
@@ -1057,6 +1091,50 @@
 
   const SAVED_JOBS_STORAGE = "gold-mobile-mechanic-saved-jobs-v1";
   const ESTIMATE_KINDS = { labor: "Labor (hours)", part: "Part", fee: "Fee" };
+
+  /** The newest rate he has actually billed: where the settings start. */
+  function latestRateCents() {
+    const newest = [...state.jobs].filter((job) => Number(job.laborRateCents) > 0)
+      .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0];
+    return newest ? Math.round(Number(newest.laborRateCents)) : 0;
+  }
+
+  function shopSettings() {
+    return FLOW ? FLOW.loadSettings(SHOP_SETTINGS_STORAGE, latestRateCents(), window.SHOP_BRAND?.settingsDefaults || null) : null;
+  }
+
+  function estimatePricing() {
+    return FLOW ? FLOW.pricingFrom(shopSettings()) : { laborPct: 0, partsMarkupPct: 0 };
+  }
+
+  /** The gear: his labor rates, labor %, parts markup and fine print. */
+  function openSettings() {
+    const dialog = $("settingsDialog");
+    const body = $("settingsBody");
+    if (!FLOW || !dialog || !body) return;
+    if (typeof flushOpenJobAutosave === "function") flushOpenJobAutosave();
+    body.innerHTML = FLOW.settingsFormHtml(shopSettings());
+    delete body.dataset.bound;
+    FLOW.bindSettingsForm(body);
+    if (!dialog.open) dialog.showModal?.();
+  }
+
+  function saveSettingsSheet() {
+    const dialog = $("settingsDialog");
+    const body = $("settingsBody");
+    if (!FLOW || !body) return;
+    const saved = FLOW.saveSettings(SHOP_SETTINGS_STORAGE, FLOW.readSettingsForm(body, shopSettings()));
+    dialog?.close();
+    // A draft he has open takes the new numbers; a sent estimate keeps its own.
+    const job = selectedJobId ? findJob(selectedJobId) : null;
+    if (job?.estimate && (job.estimate.status || "draft") === "draft" && !job.estimate.convertedAt) {
+      job.estimate.pricing = FLOW.pricingFrom(saved);
+      FLOW.repriceEstimate(job.estimate, job.laborRateCents);
+      queueJobSync(job);
+    }
+    notify("Settings saved on this phone.");
+    if (selectedJobId) void renderJob();
+  }
 
   function savedJobs() {
     return arrayFromStorage(SAVED_JOBS_STORAGE)
@@ -1075,9 +1153,15 @@
         status: "draft", token: "", lines: [], notes: "",
         taxRatePct: percentOf(job.taxRatePct),
         shopSuppliesPct: percentOf(job.shopSuppliesPct),
-        depositCents: 0
+        depositCents: 0,
+        // His labor % and parts markup at the moment this estimate began.
+        // Changing the gear later re-prices only a draft he has open.
+        pricing: estimatePricing()
       };
     }
+    // Estimates from before the gear existed were priced by hand: 0% keeps
+    // every one of their lines exactly as he typed it.
+    if (!job.estimate.pricing) job.estimate.pricing = { laborPct: 0, partsMarkupPct: 0 };
     return job.estimate;
   }
 
@@ -1101,10 +1185,68 @@
     return job.estimate?.token ? `${PORTAL_URL}#estimate/${job.estimate.token}` : "";
   }
 
-  function estimateLineRow(line, editable) {
+  /** "Book 6.0 hr + 25% = 7.5 hr, +1.0 hr adjusted" */
+  function bookHoursText(line, pricing = {}) {
+    if (!FLOW || !FLOW.hasBookHours(line)) return "";
+    const book = Number(line.bookHours || 0);
+    const pct = FLOW.pct(pricing.laborPct);
+    const padded = FLOW.laborHours(book, pct, 0);
+    const adjust = FLOW.round1(line.adjustHours || 0);
+    return `Book ${book.toFixed(1)} hr${pct ? ` + ${pct}% = ${padded.toFixed(1)} hr` : ""}${adjust
+      ? `, ${adjust > 0 ? "+" : "−"}${Math.abs(adjust).toFixed(1)} hr adjusted` : ""}`;
+  }
+
+  /** "Customer pays $230.00 each (your cost + 15%)" */
+  function partPriceText(line, pricing = {}) {
+    if (!FLOW || !FLOW.hasCost(line)) return "";
+    const pct = FLOW.pct(pricing.partsMarkupPct);
+    return `Customer pays ${money(line.unitCents)} each${pct ? ` (your cost + ${pct}%)` : ""}${line.priceSource === "ai"
+      ? " · rough AI price, check it" : ""}`;
+  }
+
+  function estimateLineRow(line, editable, pricing = {}) {
     const decision = line.decision && line.decision !== "pending"
       ? `<span class="status-pill ${line.decision === "approved" ? "invoiced" : "archived"}">${line.decision === "approved" ? "Approved" : "Declined"}</span>`
       : "";
+    const id = escapeHtml(line.id);
+    const aiTag = line.source === "ai" ? ` <span class="ai-tag">${AI_LABEL}</span>` : "";
+    const remove = `<button class="text-button" type="button" data-remove-line="${id}" aria-label="Remove ${escapeHtml(line.description || "this line")}">Remove</button>`;
+    if (editable && line.kind === "labor") {
+      return `
+      <div class="estimate-line estimate-line-edit line-box is-labor" data-estimate-line="${id}">
+        <label class="field field-wide"><span>Labor</span>
+          <input data-line-field="description" value="${escapeHtml(line.description || "")}" placeholder="Replace front brake pads and rotors"></label>
+        <div class="field line-hours"><span>Hours</span>
+          <span class="stepper">
+            <button class="step-button" type="button" data-line-step="-0.5" aria-label="Half an hour less">−</button>
+            <input data-line-field="quantity" inputmode="decimal" value="${escapeHtml(String(line.quantity ?? ""))}" aria-label="Hours">
+            <button class="step-button" type="button" data-line-step="0.5" aria-label="Half an hour more">+</button>
+          </span></div>
+        <label class="field"><span>Rate</span>
+          <span class="money-input"><b>$</b><input data-line-field="unitCents" inputmode="decimal" value="${(Number(line.unitCents || 0) / 100).toFixed(2)}"></span></label>
+        <p class="line-math" data-line-book>${escapeHtml(bookHoursText(line, pricing))}</p>
+        <span class="estimate-line-amount">Line total <strong data-line-amount>${money(estimateLineCents(line))}</strong>${aiTag}</span>
+        ${remove}
+      </div>`;
+    }
+    if (editable && FLOW && FLOW.hasCost(line)) {
+      return `
+      <div class="estimate-line estimate-line-edit line-box is-part" data-estimate-line="${id}">
+        <label class="field field-wide"><span>Part</span>
+          <input data-line-field="description" value="${escapeHtml(line.description || "")}" placeholder="Front pad set"></label>
+        <label class="field line-qty"><span>Qty</span>
+          <input data-line-field="quantity" inputmode="decimal" value="${escapeHtml(String(line.quantity ?? ""))}"></label>
+        <div class="field line-cost"><span>Your cost each</span>
+          <span class="stepper">
+            <button class="step-button" type="button" data-cost-step="-500" aria-label="Five dollars less">−</button>
+            <span class="money-input"><b>$</b><input data-line-field="costCents" inputmode="decimal" value="${(Number(line.costCents || 0) / 100).toFixed(2)}"></span>
+            <button class="step-button" type="button" data-cost-step="500" aria-label="Five dollars more">+</button>
+          </span></div>
+        <p class="line-math" data-line-price>${escapeHtml(partPriceText(line, pricing))}</p>
+        <span class="estimate-line-amount">Line total <strong data-line-amount>${money(estimateLineCents(line))}</strong>${aiTag}</span>
+        ${remove}
+      </div>`;
+    }
     if (!editable) {
       return `
         <div class="estimate-line">
@@ -1114,7 +1256,7 @@
         </div>`;
     }
     return `
-      <div class="estimate-line estimate-line-edit" data-estimate-line="${escapeHtml(line.id)}">
+      <div class="estimate-line estimate-line-edit line-box" data-estimate-line="${escapeHtml(line.id)}">
         <label class="field field-wide"><span>${escapeHtml(ESTIMATE_KINDS[line.kind] || "Line")}</span>
           <input data-line-field="description" value="${escapeHtml(line.description || "")}" placeholder="${line.kind === "labor" ? "Replace front brake pads and rotors" : line.kind === "fee" ? "Diagnostic fee" : "Front pad set"}"></label>
         <label class="field"><span>${line.kind === "labor" ? "Hours" : "Qty"}</span>
@@ -1169,8 +1311,9 @@
               : "Price the job line by line, then send the customer a link to approve it before you start."}</p>
           </div>
         </div>
+        ${editable && FLOW ? estimatePricingRow(job) : ""}
         <div class="estimate-lines">
-          ${lines.length ? lines.map((line) => estimateLineRow(line, editable)).join("")
+          ${lines.length ? lines.map((line) => estimateLineRow(line, editable, estimate?.pricing)).join("")
             : `<p class="history-empty">No lines yet. Add labor, parts or fees${editable && saved.length ? ", or start from a saved job" : ""}.</p>`}
         </div>
         ${aiEstimatePanel(job, editable)}
@@ -1178,7 +1321,6 @@
           <div class="save-row estimate-add">
             <button class="button button-quiet" type="button" data-add-line="labor">+ Labor</button>
             <button class="button button-quiet" type="button" data-add-line="part">+ Part</button>
-            <button class="button button-quiet" type="button" data-add-line="fee">+ Fee</button>
           </div>
           ${saved.length ? `
             <label class="field field-wide"><span>Add a saved job</span>
@@ -1191,17 +1333,23 @@
                 <div class="saved-job-row"><span>${escapeHtml(item.name)}</span>
                   <button class="text-button" type="button" data-remove-saved="${index}" aria-label="Remove the saved job ${escapeHtml(item.name)}">Remove</button></div>`).join("")}
             </details>` : ""}
-          ${lines.length ? `
+          <details class="estimate-extras">
+            <summary>Fees, tax and deposit (optional)</summary>
+            <div class="save-row"><button class="button button-quiet" type="button" data-add-line="fee">+ Fee</button></div>
+            ${lines.length ? `
             <div class="form-grid estimate-settings">
               <label class="field"><span>Sales tax %</span><input id="estimateTaxInput" inputmode="decimal" value="${escapeHtml(String(percentOf(estimate.taxRatePct)))}"></label>
               <label class="field"><span>Shop supplies % of labor</span><input id="estimateSuppliesInput" inputmode="decimal" value="${escapeHtml(String(percentOf(estimate.shopSuppliesPct)))}"></label>
               <label class="field"><span>Deposit to ask for</span><span class="money-input"><b>$</b><input id="estimateDepositInput" inputmode="decimal" value="${(Number(estimate.depositCents || 0) / 100).toFixed(2)}"></span></label>
-            </div>
+            </div>` : ""}
+          </details>
+          ${lines.length ? `
             <label class="field field-wide"><span>Note to the customer</span>
               <textarea class="suggestions" id="estimateNotesInput" rows="2" placeholder="Price good for 14 days. Parts may change if we find more once it's apart.">${escapeHtml(estimate.notes || "")}</textarea></label>
             <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>` : ""}
         ` : estimate?.notes ? `<p class="work-copy">${escapeHtml(estimate.notes)}</p>` : ""}
         <div id="estimateTotalsLive">${estimateTotalsMarkup(estimate)}</div>
+        ${estimateProfitMarkup(estimate)}
         ${(status === "sent" || status === "responded") && link ? `
           <div class="customer-link-row">
             <span class="detail-label">Customer's estimate link</span>
@@ -1209,12 +1357,13 @@
             <button class="button button-quiet button-compact" id="copyEstimateLinkButton" type="button">Copy link</button>
           </div>` : ""}
         ${locked ? "" : `<div class="save-row estimate-actions">
+          ${lines.length ? `<button class="button button-quiet" type="button" id="estimateDocButton">Estimate document</button>` : ""}
           ${editable && lines.length ? `<button class="button button-quiet" type="button" id="saveAsJobButton">Save as a saved job</button>
             <button class="button button-gold" type="button" id="sendEstimateButton">Send for approval</button>` : ""}
           ${status === "sent" ? `<button class="button button-dark" type="button" id="shareEstimateButton">Share link</button>
             <button class="button button-quiet" type="button" id="refreshEstimateButton">Check for answer</button>
             <button class="button button-quiet" type="button" id="editEstimateButton">Pull back to edit</button>` : ""}
-          ${status === "responded" && !estimate.convertedAt && totals.approved.total > 0 ? `<button class="button button-gold" type="button" id="convertEstimateButton">Put approved work on the invoice</button>` : ""}
+          ${status === "responded" && !estimate.convertedAt && totals.approved.total > 0 ? `<button class="button button-gold" type="button" id="convertEstimateButton">Start work: put approved work on the invoice</button>` : ""}
           ${status === "responded" ? `<button class="button button-quiet" type="button" id="editEstimateButton">Change &amp; resend</button>` : ""}
         </div>
         <div class="estimate-deposit">
@@ -1222,6 +1371,53 @@
           <p class="time-edit-note">Cash or card you already took. It comes off the balance due and the card link.</p>
         </div>`}
       </article>`;
+  }
+
+  /** Rate chips from the gear plus the percentages this estimate uses. */
+  function estimatePricingRow(job) {
+    const settings = shopSettings();
+    if (!settings) return "";
+    const pricing = job.estimate?.pricing || estimatePricing();
+    const current = FLOW.rateForCents(settings, job.laborRateCents);
+    return `
+      <div class="estimate-pricing" id="estimatePricing">
+        <div class="rate-chips" role="group" aria-label="Labor rate for this job">
+          ${settings.rates.map((rate) => {
+            const on = Boolean(current && current.id === rate.id);
+            return `<button type="button" class="rate-chip${on ? " is-on" : ""}" data-rate-pick="${escapeHtml(rate.id)}" aria-pressed="${on}">${escapeHtml(rate.name)}${rate.cents ? ` · ${money(rate.cents)}/hr` : " · set amount"}</button>`;
+          }).join("")}
+        </div>
+        <p class="time-edit-note">This job: ${money(job.laborRateCents)}/hr · book time +${FLOW.pct(pricing.laborPct)}% · parts +${FLOW.pct(pricing.partsMarkupPct)}% markup.
+          <button class="text-button" type="button" data-open-settings>Change in settings</button></p>
+      </div>`;
+  }
+
+  function estimateProfitBody(estimate) {
+    const responded = estimate.status === "responded";
+    const lines = responded ? estimate.lines.filter((line) => line.decision === "approved") : estimate.lines;
+    const totals = estimateTotals(estimate);
+    const p = FLOW.estimateProfit(lines, (responded ? totals.approved : totals.all).supplies);
+    return `
+      <div class="invoice-meta">
+        <span>Labor · ${money(p.laborCents)}</span>
+        <span>Parts billed · ${money(p.partsPriceCents)}</span>
+        <span>Parts cost · ${money(p.partsCostCents)}</span>
+        <span>Parts markup · ${money(p.partsMarkupCents)}</span>
+        ${p.feesCents ? `<span>Fees · ${money(p.feesCents)}</span>` : ""}
+        ${p.suppliesCents ? `<span>Supplies · ${money(p.suppliesCents)}</span>` : ""}
+      </div>
+      <div class="invoice-total"><span>You make before tax</span><strong>${money(p.makeCents)}</strong></div>
+      <p class="time-edit-note">Never shown to the customer.${p.noCostParts ? ` ${p.noCostParts} part line${p.noCostParts === 1 ? " has" : "s have"} no cost entered, so ${p.noCostParts === 1 ? "it counts" : "they count"} at full price.` : ""}</p>`;
+  }
+
+  /** Owner-only: what the estimate makes him, part by part. */
+  function estimateProfitMarkup(estimate) {
+    if (!FLOW || !Array.isArray(estimate?.lines) || !estimate.lines.length) return "";
+    return `
+      <details class="profit-toggle estimate-profit">
+        <summary>Owner view: what you make</summary>
+        <div id="estimateProfitBody">${estimateProfitBody(estimate)}</div>
+      </details>`;
   }
 
   /** Reads the draft estimate's inputs into `estimate` (the job's, or a scratch copy). */
@@ -1232,8 +1428,27 @@
       if (!line) return;
       line.description = String(row.querySelector('[data-line-field="description"]')?.value || "").trim();
       const quantity = Number.parseFloat(row.querySelector('[data-line-field="quantity"]')?.value || "0");
-      line.quantity = Number.isFinite(quantity) ? Math.max(0, quantity) : 0;
-      line.unitCents = parseCents(row.querySelector('[data-line-field="unitCents"]')?.value);
+      const typed = Number.isFinite(quantity) ? Math.max(0, quantity) : 0;
+      // Book-time lines keep his change as an adjustment on top of book time
+      // + labor %, so a later change of the % never undoes "rusted, +1 hr".
+      if (FLOW && FLOW.hasBookHours(line)) {
+        line.adjustHours = FLOW.round1(typed - FLOW.laborHours(line.bookHours, estimate.pricing?.laborPct, 0));
+      }
+      line.quantity = typed;
+      const unitInput = row.querySelector('[data-line-field="unitCents"]');
+      if (unitInput) {
+        const next = parseCents(unitInput.value);
+        // A rate typed on the line itself stops following the job's rate chip.
+        if (line.kind === "labor" && line.rateFromJob && next !== Number(line.unitCents || 0)) line.rateFromJob = false;
+        line.unitCents = next;
+      }
+      const costInput = row.querySelector('[data-line-field="costCents"]');
+      if (costInput) {
+        const cost = parseCents(costInput.value);
+        if (cost !== Number(line.costCents || 0)) line.priceSource = "mechanic";
+        line.costCents = cost;
+      }
+      if (FLOW) FLOW.repriceLine(line, estimate.pricing || {}, 0);
     });
     const pct = (id) => percentOf(Number.parseFloat($(id)?.value || "0"));
     if ($("estimateTaxInput")) estimate.taxRatePct = pct("estimateTaxInput");
@@ -1250,7 +1465,13 @@
       const line = estimate?.lines?.find((item) => item.id === row.dataset.estimateLine);
       const amount = row.querySelector("[data-line-amount]");
       if (line && amount) amount.textContent = money(estimateLineCents(line));
+      const book = row.querySelector("[data-line-book]");
+      if (line && book) book.textContent = bookHoursText(line, estimate.pricing);
+      const price = row.querySelector("[data-line-price]");
+      if (line && price) price.textContent = partPriceText(line, estimate.pricing);
     });
+    const profit = $("estimateProfitBody");
+    if (profit && FLOW && estimate?.lines?.length) profit.innerHTML = estimateProfitBody(estimate);
   }
 
   /** Autosave for the draft estimate, in the same chain as every other card. */
@@ -1315,9 +1536,11 @@
     if (box) box.innerHTML = runningInvoiceFigures(job, invoiceDraft(job));
   }
 
-  function convertEstimate(job) {
+  function convertEstimate(job, { allLines = false } = {}) {
     const estimate = job.estimate;
-    const approved = (estimate?.lines || []).filter((line) => line.decision === "approved");
+    // allLines: he converted it himself (agreed in person, or no link sent),
+    // so every line is the work. Otherwise only what the customer approved.
+    const approved = (estimate?.lines || []).filter((line) => allLines || line.decision === "approved");
     if (!approved.length) return false;
     const labor = approved.filter((line) => line.kind === "labor");
     if (labor.length) {
@@ -1385,12 +1608,48 @@
       const estimate = ensureEstimate(job);
       readEstimateForm(estimate);
       const kind = button.dataset.addLine;
-      estimate.lines.push({
+      const line = {
         id: uid(), kind, description: "", quantity: 1,
         unitCents: kind === "labor" ? Number(job.laborRateCents || 0) : 0, decision: "pending"
-      });
+      };
+      if (kind === "labor") line.rateFromJob = true;
+      // A part he adds is priced as his cost; the markup makes the price.
+      if (kind === "part" && FLOW) line.costCents = 0;
+      estimate.lines.push(line);
       save();
     }));
+
+    card.querySelectorAll("[data-line-step]").forEach((button) => button.addEventListener("click", () => {
+      const input = button.closest("[data-estimate-line]")?.querySelector('[data-line-field="quantity"]');
+      if (!input || !job.estimate || job.estimate.status !== "draft") return;
+      const next = Math.max(0, Math.round(((Number.parseFloat(input.value) || 0) + Number(button.dataset.lineStep)) * 10) / 10);
+      input.value = String(next);
+      if (persistEstimate(job)) refreshEstimateTotals(job.estimate);
+    }));
+
+    card.querySelectorAll("[data-cost-step]").forEach((button) => button.addEventListener("click", () => {
+      const input = button.closest("[data-estimate-line]")?.querySelector('[data-line-field="costCents"]');
+      if (!input || !job.estimate || job.estimate.status !== "draft") return;
+      input.value = (Math.max(0, parseCents(input.value) + Number(button.dataset.costStep)) / 100).toFixed(2);
+      if (persistEstimate(job)) refreshEstimateTotals(job.estimate);
+    }));
+
+    card.querySelectorAll("[data-rate-pick]").forEach((button) => button.addEventListener("click", () => {
+      const rate = shopSettings()?.rates.find((item) => item.id === button.dataset.ratePick);
+      if (!rate) return;
+      if (!rate.cents) {
+        notify(`Set the amount for ${rate.name} in settings first.`, true);
+        openSettings();
+        return;
+      }
+      readEstimateForm(job.estimate);
+      job.laborRateCents = rate.cents;
+      job.rateName = rate.name;
+      if (job.estimate && job.estimate.status === "draft" && FLOW) FLOW.repriceEstimate(job.estimate, rate.cents);
+      save(`${rate.name}: ${money(rate.cents)}/hr on this job.`);
+    }));
+
+    card.querySelectorAll("[data-open-settings]").forEach((button) => button.addEventListener("click", () => openSettings()));
 
     card.querySelectorAll("[data-remove-line]").forEach((button) => button.addEventListener("click", () => {
       readEstimateForm(job.estimate);
@@ -1446,7 +1705,11 @@
       if (blank) return notify("Every line needs a description and a price before you send it.", true);
       if (!String(job.customerName || "").trim()) return notify("Add the customer's name first.", true);
       if (estimate.lines.some((line) => line.source === "ai")
-        && !window.confirm("Some hours and parts came from the AI estimate. Did you check them before the customer sees them?")) return;
+        && !window.confirm("Some hours and part prices came from the AI estimate. Did you check them before the customer sees them?")) return;
+      // The terms he set in the gear print on the customer's copy as they
+      // stood when he sent it.
+      estimate.finePrint = shopSettings()?.finePrint || "";
+      estimate.docHeader = shopSettings()?.docHeader || "";
       estimate.token = estimateToken();
       estimate.status = "sent";
       estimate.sentAt = new Date().toISOString();
@@ -1507,9 +1770,14 @@
 
     $("convertEstimateButton")?.addEventListener("click", () => {
       if (!convertEstimate(job)) return;
+      // Approved means start work: the job becomes the invoice and the clock
+      // is the next thing he needs, at the top of the work order.
+      job.documentMode = "invoice";
+      openTabs.set(job.id, "clock");
       save(job.flatLaborFromEstimate
-        ? "Approved work is on the invoice. Labor is now the flat quoted amount."
-        : "Approved work is on the invoice.");
+        ? "Approved work is on the invoice. Labor is now the flat quoted amount. Clock in when you start."
+        : "Approved work is on the invoice. Clock in when you start.");
+      window.scrollTo({ top: 0, behavior: "smooth" });
     });
 
     $("aiEstimateButton")?.addEventListener("click", () => {
@@ -1570,7 +1838,7 @@
         <p class="ai-estimate-total"><strong>${hours.toFixed(1)} hr</strong>${rate ? ` · ${money(Math.round(hours * rate))} labor at ${money(rate)}/hr` : ""}</p>
         <ul class="ai-estimate-jobs">${ai.jobs.map((item) => `
           <li><strong>${escapeHtml(item.title)}</strong> · ${Number(item.hours).toFixed(1)} hr${item.note ? `<br><span class="time-edit-note">${escapeHtml(item.note)}</span>` : ""}</li>`).join("")}</ul>
-        <p class="time-edit-note">Not official book time. Parts are listed at $0 for you to price; check every line before sending.</p>
+        <p class="time-edit-note">Not official book time. Part prices are the AI's rough high side; check every line before sending.</p>
         ${button ? `<div class="save-row ai-estimate-actions">${button}</div>` : ""}
       </div>`;
   }
@@ -1581,11 +1849,14 @@
    * materials checklist. A redo replaces the AI lines it added last time and
    * leaves every line the mechanic typed himself.
    */
-  function applyAiEstimate(job, result) {
-    job.aiEstimate = { jobs: result.jobs, requestedAt: new Date().toISOString() };
+  function applyAiEstimate(job, result, batch = "work") {
+    job.aiEstimate = { jobs: result.jobs, requestedAt: new Date().toISOString(), batch };
     const estimate = ensureEstimate(job);
     if (estimate.status !== "draft") return;
-    estimate.lines = estimate.lines.filter((line) => line.source !== "ai");
+    // A redo replaces only the AI lines from the same source: re-running the
+    // typed work never wipes what the inspection recommended, or the reverse.
+    estimate.lines = estimate.lines.filter((line) => line.source !== "ai" || (line.aiBatch || "work") !== batch);
+    const pricing = estimate.pricing || {};
     const rate = Number(job.laborRateCents || 0);
     const materials = Array.isArray(job.materials) ? job.materials : [];
     // Matched on the name alone: a checklist entry reads "Coolant × 2", and a
@@ -1593,11 +1864,23 @@
     const materialKey = (text) => String(text || "").replace(/\s×\s[\d.]+$/, "").trim().toLowerCase();
     const have = new Set(materials.map((item) => materialKey(item.description)));
     result.jobs.forEach((item) => {
-      estimate.lines.push({ id: uid(), kind: "labor", description: item.title, quantity: item.hours,
-        unitCents: rate, decision: "pending", source: "ai" });
+      const labor = { id: uid(), kind: "labor", description: item.title, quantity: item.hours,
+        unitCents: rate, decision: "pending", source: "ai", aiBatch: batch,
+        bookHours: item.hours, adjustHours: 0, rateFromJob: true };
+      if (FLOW) FLOW.repriceLine(labor, pricing, rate);
+      estimate.lines.push(labor);
       [...item.parts, ...item.consumables].forEach((part) => {
-        estimate.lines.push({ id: uid(), kind: "part", description: part.name, quantity: part.quantity,
-          unitCents: 0, decision: "pending", source: "ai" });
+        // His cost is the high side of the AI's rough range; his markup sets
+        // the price. No range came back: $0, and the price gate holds it.
+        const cost = Math.max(0, Math.round(Number(part.priceHighCents) || 0));
+        const line = { id: uid(), kind: "part", description: part.name, quantity: part.quantity,
+          unitCents: 0, decision: "pending", source: "ai", aiBatch: batch };
+        if (FLOW) {
+          line.costCents = cost;
+          line.priceSource = cost ? "ai" : "";
+          FLOW.repriceLine(line, pricing, rate);
+        }
+        estimate.lines.push(line);
         const key = materialKey(part.name);
         if (!have.has(key)) {
           have.add(key);
@@ -1608,7 +1891,7 @@
     job.materials = materials;
   }
 
-  async function requestAiEstimate(job, { quiet = false } = {}) {
+  async function requestAiEstimate(job, { quiet = false, work = null, batch = "work" } = {}) {
     if (aiEstimateInFlight) return false;
     if (!navigator.onLine) {
       if (!quiet) notify("You're offline. The AI estimate needs signal.", true);
@@ -1622,14 +1905,17 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           vehicle: { year: job.vehicleYear || "", make: job.vehicleMake || "", model: job.vehicleModel || "" },
-          work: job.agreedWork || ""
+          work: work ?? job.agreedWork ?? ""
         })
       });
       const result = await response.json();
       if (!Array.isArray(result?.jobs) || !result.jobs.length) throw new Error("The AI couldn't estimate that work.");
-      applyAiEstimate(job, result);
+      // A sync while the AI worked can swap in a fresh copy of the job.
+      job = findJob(job.id) || job;
+      if (job.estimate && job.estimate.status && job.estimate.status !== "draft") throw new Error("The estimate went to the customer while the AI worked. Pull it back to add these.");
+      applyAiEstimate(job, result, batch);
       queueJobSync(job);
-      notify("AI estimate added. Check the hours and price the parts.");
+      notify("AI estimate added. Check the hours and the rough part prices before you send it.");
       return true;
     } catch (error) {
       if (!quiet) notify(error?.message || "The AI estimate didn't come back.", true);
@@ -1842,8 +2128,17 @@
     }
   }
 
-  function showBoard() {
+  function leaveWorkOrder() {
+    if (selectedJobId && jobView.dataset.jobId === selectedJobId) {
+      flushOpenJobAutosave?.();
+      rememberWorkOrder(selectedJobId);
+    }
     flushOpenJobAutosave = null;
+    renderVersion++;
+  }
+
+  function showBoard() {
+    leaveWorkOrder();
     selectedJobId = null;
     // Unsaved time-sheet rows belong to the job that was open. Carrying them to
     // the next job would offer to bill one customer for another's hours.
@@ -1853,7 +2148,12 @@
     boardView.classList.remove("hidden");
     revokeObjectUrls();
     renderBoard();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    const origin = boardReturn;
+    boardReturn = null;
+    const row = origin && Array.from(boardView.querySelectorAll(origin.selector))
+      .find(el => el.closest("[data-job-id]")?.dataset.jobId === origin.id);
+    row?.focus?.({ preventScroll: true });
+    window.scrollTo({ top: origin?.y || 0, behavior: "instant" });
   }
 
   function closeOpenSwipes(exceptRow = null) {
@@ -2174,14 +2474,200 @@
   }
 
   function renderBoardModes() {
-    const byCustomer = state.boardMode === "customer";
-    const jobsButton = $("boardModeJobs");
-    const customersButton = $("boardModeCustomers");
-    if (!jobsButton || !customersButton) return;
-    jobsButton.classList.toggle("is-active", !byCustomer);
-    customersButton.classList.toggle("is-active", byCustomer);
-    jobsButton.setAttribute("aria-pressed", String(!byCustomer));
-    customersButton.setAttribute("aria-pressed", String(byCustomer));
+    const mode = state.boardMode === "customer" || state.boardMode === "appointments" ? state.boardMode : "jobs";
+    for (const [id, key] of [["boardModeJobs", "jobs"], ["boardModeCustomers", "customer"], ["boardModeAppointments", "appointments"]]) {
+      const button = $(id);
+      if (!button) continue;
+      button.classList.toggle("is-active", mode === key);
+      button.setAttribute("aria-pressed", String(mode === key));
+    }
+  }
+
+  // ------------------------------------------ 1 clients & vehicles, 3 appointments
+  //
+  // Home is three numbered tabs: 1 Clients & vehicles, 2 Job cards and
+  // 3 Appointments. A client opens to their profile (vehicles, estimates,
+  // invoices); a vehicle opens to its own page (VIN, history, reminders).
+  // Everything is grouped from the jobs themselves, so there is no second
+  // customer list to keep in step with the ledger.
+
+  let openClientId = "";
+  let openVehicleKey = "";
+  let clientTab = "vehicles";
+  let vehicleTab = "history";
+  const squashKey = (value) => String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+  /** One entry per actual vehicle: jobs that share a VIN, a plate or a year/make/model. */
+  function clientVehicles(jobs) {
+    const parent = new Map(jobs.map((job) => [job.id, job.id]));
+    const find = (id) => {
+      while (parent.get(id) !== id) id = parent.get(id);
+      return id;
+    };
+    const seen = new Map();
+    for (const job of jobs) {
+      const car = squashKey(`${job.vehicleYear}${job.vehicleMake}${job.vehicleModel}`);
+      const keys = [
+        squashKey(job.vehicleVin).length >= 11 ? `vin:${squashKey(job.vehicleVin)}` : "",
+        squashKey(job.vehiclePlate).length >= 3 ? `plate:${squashKey(job.vehiclePlate)}` : "",
+        car ? `car:${car}` : ""
+      ].filter(Boolean);
+      for (const key of keys) {
+        if (!seen.has(key)) {
+          seen.set(key, job.id);
+          continue;
+        }
+        const rootA = find(seen.get(key));
+        const rootB = find(job.id);
+        if (rootA !== rootB) parent.set(rootB, rootA);
+      }
+    }
+    const groups = new Map();
+    for (const job of jobs) {
+      const root = find(job.id);
+      if (!groups.has(root)) groups.set(root, []);
+      groups.get(root).push(job);
+    }
+    return [...groups.entries()].map(([key, members]) => {
+      const newest = [...members].sort((x, y) => String(y.createdAt).localeCompare(String(x.createdAt)));
+      const pick = (field) => newest.map((job) => String(job[field] || "").trim()).find(Boolean) || "";
+      return {
+        key,
+        jobs: newest,
+        name: [pick("vehicleYear"), pick("vehicleMake"), pick("vehicleModel")].filter(Boolean).join(" ") || "Vehicle not recorded",
+        plate: pick("vehiclePlate"),
+        vin: pick("vehicleVin"),
+        odometer: pick("vehicleOdometer"),
+        unit: pick("vehicleUnit")
+      };
+    });
+  }
+
+  function clientMoney(jobs) {
+    let invoiced = 0;
+    let owed = 0;
+    for (const job of jobs) {
+      if (job.status !== "invoiced" || !job.invoice) continue;
+      invoiced += Number(job.invoice.totalCents || 0);
+      owed += EXTRAS ? (EXTRAS.invoiceBalance(job)?.balanceCents || 0) : Number(job.invoice.balanceDueCents ?? job.invoice.totalCents ?? 0);
+    }
+    return { invoiced, owed, paid: Math.max(0, invoiced - owed) };
+  }
+
+  function initials(name) {
+    const parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+    return ((parts[0]?.[0] || "?") + (parts.length > 1 ? parts.at(-1)[0] : "")).toUpperCase();
+  }
+
+  const isEstimateJob = (job) => (job.estimate?.lines || []).length > 0 && docMode(job) === "estimate";
+  const isInvoiceJob = (job) => job.status === "invoiced" && job.invoice;
+
+  /** A tappable line in a client's or a vehicle's lists. */
+  function docRow(job, kind) {
+    const estimate = job.estimate;
+    const right = kind === "estimate"
+      ? `${escapeHtml({ draft: "Draft", sent: "Sent", responded: "Answered" }[estimate?.status] || "Draft")} · ${money(estimateTotals(estimate || {}).all.total)}`
+      : kind === "invoice"
+        ? (() => {
+          const owed = EXTRAS ? (EXTRAS.invoiceBalance(job)?.balanceCents || 0) : Number(job.invoice.balanceDueCents ?? job.invoice.totalCents ?? 0);
+          return `${money(job.invoice.totalCents)} · ${owed > 0 ? `${money(owed)} owed` : "Paid"}`;
+        })()
+        : `${escapeHtml(STATUS_COPY[job.status] || job.status)}${job.vehicleOdometer ? ` · ${escapeHtml(job.vehicleOdometer)} mi` : ""}`;
+    const title = kind === "invoice" ? (job.invoice.invoiceNumber || job.id) : kind === "estimate" ? `Estimate · ${job.id}` : calendarDate(job.createdAt);
+    return `
+      <button class="client-doc-row" type="button" data-job-id="${escapeHtml(job.id)}">
+        <span><strong>${escapeHtml(title)}</strong>
+          <small>${escapeHtml(String(job.agreedWork || vehicleName(job) || "").split("\n")[0].slice(0, 80))}</small></span>
+        <span class="client-doc-right">${right}</span>
+      </button>`;
+  }
+
+  function subTabs(attr, active, tabs) {
+    return `<div class="client-tabs" role="group">${tabs.map(([key, label, count]) => `
+      <button type="button" class="client-tab${active === key ? " is-active" : ""}" ${attr}="${key}" aria-pressed="${active === key}">${escapeHtml(label)}${count != null ? ` <b>${count}</b>` : ""}</button>`).join("")}</div>`;
+  }
+
+  function vehiclePage(group, vehicle) {
+    const estimates = vehicle.jobs.filter(isEstimateJob);
+    const invoices = vehicle.jobs.filter(isInvoiceJob);
+    const reminders = EXTRAS ? EXTRAS.remindersDue(vehicle.jobs, Date.now(), 3650) : [];
+    const tab = ["owner", "estimates", "invoices", "history", "reminders"].includes(vehicleTab) ? vehicleTab : "history";
+    const list = (rows, empty) => rows.length ? `<div class="client-docs">${rows.join("")}</div>` : `<p class="history-empty">${empty}</p>`;
+    const panels = {
+      owner: `<div class="detail-readout">
+          <div class="readout-row"><span class="detail-label">Owner</span><strong>${escapeHtml(group.name)}</strong></div>
+          <div class="readout-row"><span class="detail-label">Phone</span><strong>${group.phones.length ? group.phones.map(escapeHtml).join(" · ") : "Not entered"}</strong></div>
+        </div>`,
+      estimates: list(estimates.map((job) => docRow(job, "estimate")), "No open estimates for this vehicle."),
+      invoices: list(invoices.map((job) => docRow(job, "invoice")), "No invoices for this vehicle yet."),
+      history: list(vehicle.jobs.map((job) => docRow(job, "history")), "No visits yet."),
+      reminders: reminders.length ? `<ul class="vehicle-reminders">${reminders.map((r) => `<li class="${r.overdue ? "is-overdue" : ""}"><strong>${escapeHtml(r.label)}</strong>
+          <span>${[r.dueDate ? escapeHtml(r.dueDate) : "", r.dueMiles ? `${Number(r.dueMiles).toLocaleString("en-US")} mi` : ""].filter(Boolean).join(" · ") || "No date set"}</span></li>`).join("")}</ul>`
+        : `<p class="history-empty">No service reminders. Add one on the vehicle's last invoice.</p>`
+    };
+    return `
+      <div class="vehicle-page">
+        <button class="back-button" type="button" data-vehicle-back>← ${escapeHtml(group.name)}</button>
+        <h4 class="vehicle-page-title">${escapeHtml(vehicle.name)}</h4>
+        <div class="detail-readout vehicle-info">
+          <div class="readout-row"><span class="detail-label">Plate</span><strong>${escapeHtml(vehicle.plate || "(no plate)")}</strong></div>
+          <div class="readout-row"><span class="detail-label">VIN</span><strong class="vin-text">${escapeHtml(vehicle.vin || "Not entered")}</strong>
+            ${vehicle.vin ? `<button class="button button-quiet button-compact" type="button" data-copy-vin="${escapeHtml(vehicle.vin)}">Copy</button>` : ""}</div>
+          <div class="readout-row"><span class="detail-label">Last mileage</span><strong>${escapeHtml(vehicle.odometer || "Not entered")}</strong></div>
+          ${vehicle.unit ? `<div class="readout-row"><span class="detail-label">Unit #</span><strong>${escapeHtml(vehicle.unit)}</strong></div>` : ""}
+        </div>
+        <div class="save-row"><button class="button button-gold" type="button" data-client-newjob="${escapeHtml(group.id)}" data-vehicle="${escapeHtml(vehicle.key)}">+ New job for this vehicle</button></div>
+        ${subTabs("data-vehicle-tab", tab, [["owner", "Owner"], ["estimates", "Estimates", estimates.length], ["invoices", "Invoices", invoices.length], ["history", "History", vehicle.jobs.length], ["reminders", "Reminders", reminders.length]])}
+        <div class="client-tab-panel">${panels[tab]}</div>
+      </div>`;
+  }
+
+  function clientProfile(group) {
+    const vehicles = clientVehicles(group.jobs);
+    const estimates = group.jobs.filter(isEstimateJob);
+    const invoices = group.jobs.filter(isInvoiceJob);
+    const totals = clientMoney(group.jobs);
+    const tab = ["vehicles", "estimates", "invoices", "jobs"].includes(clientTab) ? clientTab : "vehicles";
+    const list = (rows, empty) => rows.length ? `<div class="client-docs">${rows.join("")}</div>` : `<p class="history-empty">${empty}</p>`;
+    const jobs = group.jobs.map((job) => `
+        <button class="customer-job" type="button" data-job-id="${escapeHtml(job.id)}" data-status="${escapeHtml(job.status)}">
+          <span class="customer-job-id">${escapeHtml(job.id)}</span>
+          <span class="customer-job-car">${escapeHtml(vehicleName(job) || "Vehicle not named")}</span>
+          <span class="status-pill ${escapeHtml(job.status)}">${escapeHtml(STATUS_COPY[job.status] || job.status)}</span>
+          <span class="customer-job-time">${duration(billableSeconds(job))}</span>
+        </button>`).join("");
+    const panels = {
+      vehicles: vehicles.map((vehicle) => `
+        <button class="client-vehicle" type="button" data-vehicle-open="${escapeHtml(vehicle.key)}">
+          <strong>${escapeHtml(vehicle.name)}</strong>
+          <small>${escapeHtml(vehicle.plate || "(no plate)")}${vehicle.vin ? ` · VIN ${escapeHtml(vehicle.vin)}` : ""}${vehicle.odometer ? ` · ${escapeHtml(vehicle.odometer)} mi` : ""}</small>
+        </button>`).join(""),
+      estimates: list(estimates.map((job) => docRow(job, "estimate")), "No open estimates."),
+      invoices: list(invoices.map((job) => docRow(job, "invoice")), "No invoices yet."),
+      jobs: ""
+    };
+    const newest = group.jobs[0];
+    return `
+        <header class="customer-card-head">
+          <h3>${escapeHtml(group.name)}</h3>
+          <span class="customer-count">${group.jobs.length} ${group.jobs.length === 1 ? "job" : "jobs"}</span>
+        </header>
+        ${group.aliases.length ? `<p class="customer-aliases">Also entered as ${group.aliases.map(escapeHtml).join(" · ")}</p>` : ""}
+        <p class="customer-phones">${group.phones.length ? group.phones.map(escapeHtml).join(" · ") : "No number on file"}</p>
+        ${group.needsReview ? `<p class="customer-review">Two different numbers under this name. Check it is one person.</p>` : ""}
+        <div class="client-actions">
+          ${customerPortalLink(newest) ? `<button class="button button-quiet button-compact" type="button" data-client-portal="${escapeHtml(newest.id)}">Client portal link</button>` : ""}
+          ${EXTRAS ? `<button type="button" class="button button-quiet button-compact" data-statement="${escapeHtml(group.id)}">Statement</button>` : ""}
+          <button class="button button-gold button-compact" type="button" data-client-newjob="${escapeHtml(group.id)}">+ New job</button>
+        </div>
+        <div class="client-money">
+          <span><strong>${money(totals.invoiced)}</strong> Invoiced</span>
+          <span class="is-paid"><strong>${money(totals.paid)}</strong> Paid</span>
+          <span><strong>${money(totals.owed)}</strong> Due</span>
+        </div>
+        ${subTabs("data-client-tab", tab, [["vehicles", "Vehicles", vehicles.length], ["estimates", "Estimates", estimates.length], ["invoices", "Invoices", invoices.length], ["jobs", "All jobs", group.jobs.length]])}
+        <div class="client-tab-panel"${tab === "jobs" ? " hidden" : ""}>${panels[tab]}</div>
+        <div class="customer-jobs"${tab === "jobs" ? "" : " hidden"}>${jobs}</div>`;
   }
 
   function renderCustomerBoard() {
@@ -2192,47 +2678,60 @@
     if (!groups.length) {
       grid.innerHTML = `
         <div class="empty-state">
-          <strong>No customers yet.</strong>
+          <strong>No clients yet.</strong>
           <p>Every work order you save files itself under the person who owns the car.</p>
         </div>`;
       return;
     }
+    if (openClientId && !groups.some((group) => group.id === openClientId)) openClientId = "";
+    const open = groups.find((group) => group.id === openClientId);
+    const vehicle = open && openVehicleKey ? clientVehicles(open.jobs).find((item) => item.key === openVehicleKey) : null;
+    if (!vehicle) openVehicleKey = "";
 
-    const exportBar = EXTRAS
-      ? `<div class="customer-export"><button class="button button-quiet" type="button" id="exportCustomersButton">Download customer list (CSV)</button></div>`
-      : "";
-    grid.innerHTML = exportBar + groups.map((group) => {
-      const review = group.needsReview
-        ? `<p class="customer-review">Two different numbers under this name. Check it is one person.</p>`
-        : "";
-      const vehicles = group.vehicles.length
-        ? `<span class="customer-cars">${group.vehicles.map((car) => `<span>${escapeHtml(car)}</span>`).join("")}</span>`
-        : `<span class="customer-cars"><span>Vehicle not recorded</span></span>`;
-      const jobs = group.jobs.map((job) => `
-        <button class="customer-job" type="button" data-job-id="${escapeHtml(job.id)}" data-status="${escapeHtml(job.status)}">
-          <span class="customer-job-id">${escapeHtml(job.id)}</span>
-          <span class="customer-job-car">${escapeHtml(vehicleName(job) || "Vehicle not named")}</span>
-          <span class="status-pill ${escapeHtml(job.status)}">${escapeHtml(STATUS_COPY[job.status] || job.status)}</span>
-          <span class="customer-job-time">${duration(billableSeconds(job))}</span>
-        </button>`).join("");
+    const top = open
+      ? `<button class="back-button" type="button" data-client-back>← All clients</button>`
+      : `<div class="client-search"><input id="clientSearch" type="search" placeholder="Search name, phone, plate or VIN" autocomplete="off" aria-label="Search clients"></div>
+        ${EXTRAS ? `<div class="customer-export"><button class="button button-quiet" type="button" id="exportCustomersButton">Download client list (CSV)</button></div>` : ""}`;
+    grid.innerHTML = top + groups.map((group) => {
+      const money_ = clientMoney(group.jobs);
+      const cars = clientVehicles(group.jobs);
+      const search = [group.name, ...group.aliases, ...group.phones, ...group.phones.map(phoneKey),
+        ...cars.flatMap((car) => [car.name, car.plate, car.vin])].join(" ").toLowerCase();
+      const isOpen = group.id === openClientId;
       return `
-        <article class="customer-card" data-customer-id="${escapeHtml(group.id)}">
-          <header class="customer-card-head">
-            <h3>${escapeHtml(group.name)}</h3>
-            <span class="customer-count">${group.jobs.length} ${group.jobs.length === 1 ? "job" : "jobs"}</span>
-          </header>
-          ${group.aliases.length ? `<p class="customer-aliases">Also entered as ${group.aliases.map(escapeHtml).join(" · ")}</p>` : ""}
-          <p class="customer-phones">${group.phones.length ? group.phones.map(escapeHtml).join(" · ") : "No number on file"}</p>
-          ${EXTRAS ? EXTRAS.fleetBlock(group.id, group.jobs.map((ref) => findJob(ref.id) || ref)) : vehicles}
-          ${review}
-          <div class="customer-jobs">${jobs}</div>
+        <article class="customer-card${isOpen ? " is-open" : ""}" data-customer-id="${escapeHtml(group.id)}" data-search="${escapeHtml(search)}"${open && !isOpen ? " hidden" : ""}>
+          <button class="client-row" type="button" data-client-open="${escapeHtml(group.id)}" aria-expanded="${isOpen}"${isOpen ? " hidden" : ""}>
+            <span class="client-avatar" aria-hidden="true">${escapeHtml(initials(group.name))}</span>
+            <span class="client-row-text"><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(group.phones[0] || "No number on file")}</small></span>
+            <span class="client-row-meta">${cars.length} vehicle${cars.length === 1 ? "" : "s"}${money_.owed ? `<br><b>${money(money_.owed)} due</b>` : ""}</span>
+          </button>
+          <div class="client-profile"${isOpen ? "" : " hidden"}>
+            ${isOpen && vehicle ? vehiclePage(group, vehicle) : clientProfile(group)}
+          </div>
         </article>`;
     }).join("");
 
-    // Bound once, on the container. Re-binding per button after an innerHTML
-    // swap is how a tap ends up firing twice.
+    const searchBox = $("clientSearch");
+    if (searchBox) {
+      searchBox.value = state.clientSearch || "";
+      const filter = () => {
+        state.clientSearch = searchBox.value;
+        const query = squashKey(searchBox.value) ? searchBox.value.trim().toLowerCase() : "";
+        const digits = searchBox.value.replace(/\D/g, "");
+        for (const card of grid.querySelectorAll(".customer-card")) {
+          const text = card.dataset.search || "";
+          card.hidden = Boolean(query) && !text.includes(query) && !(digits.length >= 3 && text.includes(digits));
+        }
+      };
+      searchBox.addEventListener("input", filter);
+      filter();
+    }
+
+    // Bound once per render, on the container: re-binding per button after
+    // an innerHTML swap is how a tap ends up firing twice.
     grid.onclick = (event) => {
-      const statementButton = event.target.closest("[data-statement]");
+      const target = event.target;
+      const statementButton = target.closest("[data-statement]");
       if (statementButton) {
         const group = groups.find((item) => item.id === statementButton.dataset.statement);
         if (!group) return;
@@ -2242,15 +2741,140 @@
         downloadBlob(new Blob([html], { type: "text/html" }), `statement-${safe}.html`);
         return;
       }
-      if (event.target.closest("#exportCustomersButton")) {
+      if (target.closest("#exportCustomersButton")) {
         const byId = Object.fromEntries(state.jobs.map((job) => [job.id, job]));
         const csv = EXTRAS.customersCsv(groups, byId);
         downloadBlob(new Blob([csv], { type: "text/csv" }), `${BRAND.backupFilename.replace(/-backup$/, "")}-customers.csv`);
         return;
       }
-      const button = event.target.closest("[data-job-id]");
+      const openButton = target.closest("[data-client-open]");
+      if (openButton) {
+        openClientId = openButton.dataset.clientOpen;
+        openVehicleKey = "";
+        clientTab = "vehicles";
+        renderCustomerBoard();
+        window.scrollTo?.({ top: grid.getBoundingClientRect?.().top + window.scrollY - topbarHeight() - 70 || 0 });
+        return;
+      }
+      if (target.closest("[data-client-back]")) {
+        openClientId = "";
+        openVehicleKey = "";
+        renderCustomerBoard();
+        return;
+      }
+      const tabButton = target.closest("[data-client-tab]");
+      if (tabButton) {
+        clientTab = tabButton.dataset.clientTab;
+        renderCustomerBoard();
+        return;
+      }
+      const vehicleButton = target.closest("[data-vehicle-open]");
+      if (vehicleButton) {
+        openVehicleKey = vehicleButton.dataset.vehicleOpen;
+        vehicleTab = "history";
+        renderCustomerBoard();
+        return;
+      }
+      if (target.closest("[data-vehicle-back]")) {
+        openVehicleKey = "";
+        renderCustomerBoard();
+        return;
+      }
+      const vehicleTabButton = target.closest("[data-vehicle-tab]");
+      if (vehicleTabButton) {
+        vehicleTab = vehicleTabButton.dataset.vehicleTab;
+        renderCustomerBoard();
+        return;
+      }
+      const copyVin = target.closest("[data-copy-vin]");
+      if (copyVin) {
+        navigator.clipboard?.writeText(copyVin.dataset.copyVin).then(() => notify("VIN copied."), () => notify(copyVin.dataset.copyVin));
+        return;
+      }
+      const portal = target.closest("[data-client-portal]");
+      if (portal) {
+        const job = findJob(portal.dataset.clientPortal);
+        const link = job && customerPortalLink(job);
+        if (!link) return;
+        if (navigator.share) navigator.share({ title: "Your invoices", text: link }).catch(() => {});
+        else navigator.clipboard?.writeText(link).then(() => notify("Client portal link copied."), () => notify(link));
+        return;
+      }
+      const newJob = target.closest("[data-client-newjob]");
+      if (newJob) {
+        const group = groups.find((item) => item.id === newJob.dataset.clientNewjob);
+        if (!group) return;
+        const cars = clientVehicles(group.jobs);
+        const car = newJob.dataset.vehicle ? cars.find((item) => item.key === newJob.dataset.vehicle) : cars.length === 1 ? cars[0] : null;
+        void openNewJobFor(group, car);
+        return;
+      }
+      const button = target.closest("[data-job-id]");
       if (!button) return;
       openJob(button.dataset.jobId);
+    };
+  }
+
+  /** New job with the client (and the car, when there is one) already picked. */
+  async function openNewJobFor(group, car) {
+    await openNewJob();
+    if (!jobDialog.open) return;
+    if (loadJobDraft()) {
+      notify("Finish or cancel the job draft you already started first.");
+      return;
+    }
+    const newest = group.jobs[0] || {};
+    const fill = {
+      customerName: group.name, customerPhone: group.phones[0] || "", customerEmail: newest.customerEmail || "",
+      vehicleYear: car ? car.jobs[0].vehicleYear || "" : "", vehicleMake: car ? car.jobs[0].vehicleMake || "" : "",
+      vehicleModel: car ? car.jobs[0].vehicleModel || "" : "", vehiclePlate: car?.plate || "", vehicleVin: car?.vin || ""
+    };
+    for (const [name, value] of Object.entries(fill)) setField(jobForm, name, value);
+    if (car) {
+      showPickedCar(fill);
+      jobForm.querySelector('[name="vehicleOdometer"]')?.focus?.();
+    } else {
+      showCarFields();
+      jobForm.querySelector('[name="vehicleYear"]')?.focus?.();
+    }
+  }
+
+  function renderAppointments() {
+    const grid = $("appointmentsGrid");
+    if (!grid) return;
+    const today = new Date().toISOString().slice(0, 10);
+    const requests = state.jobs
+      .filter((job) => !job.archived && job.requestedDay && job.status === "draft" && String(job.requestedDay) >= today)
+      .sort((a, b) => String(a.requestedDay).localeCompare(String(b.requestedDay)));
+    const dayLabel = (day) => {
+      const date = new Date(`${day}T12:00:00`);
+      return Number.isFinite(date.getTime()) ? date.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }) : day;
+    };
+    const reminders = EXTRAS ? EXTRAS.boardRemindersPanel(state.jobs) : "";
+    grid.innerHTML = `
+      <section class="content-card appointments-card">
+        <div class="card-heading">
+          <div>
+            <p class="eyebrow">Your calendar</p>
+            <h2>Appointments</h2>
+            <p>Check a day before you promise it. Your Google Calendar opens in its own app or tab.</p>
+          </div>
+          <div class="card-cta"><a class="button button-dark" href="https://calendar.google.com/calendar/r" target="_blank" rel="noopener">Open Google Calendar</a></div>
+        </div>
+        <h3 class="appointments-sub">Requested on your website</h3>
+        ${requests.length ? `<div class="client-docs">${requests.map((job) => `
+          <button class="client-doc-row" type="button" data-job-id="${escapeHtml(job.id)}">
+            <span><strong>${escapeHtml(dayLabel(job.requestedDay))} · ${escapeHtml(job.customerName || "Customer")}</strong>
+              <small>${escapeHtml(vehicleName(job) || "Vehicle not given")}</small></span>
+            <span class="client-doc-right">Confirm</span>
+          </button>`).join("")}</div>`
+          : `<p class="history-empty">No website requests waiting.</p>`}
+        ${reminders ? `<div class="appointments-reminders">${reminders}</div>` : ""}
+        <p class="time-edit-note">Showing your Google Calendar's own appointments on this tab takes a one-time Google sign-in. That is the next step.</p>
+      </section>`;
+    grid.onclick = (event) => {
+      const button = event.target.closest("[data-job-id]");
+      if (button) openJob(button.dataset.jobId);
     };
   }
 
@@ -2258,14 +2882,21 @@
     saveState();
     renderBoardModes();
     const byCustomer = state.boardMode === "customer";
+    const byDay = state.boardMode === "appointments";
     const jobGrid = $("jobGrid");
     const customerGrid = $("customerGrid");
-    if (jobGrid) jobGrid.classList.toggle("hidden", byCustomer);
+    const appointmentsGrid = $("appointmentsGrid");
+    if (jobGrid) jobGrid.classList.toggle("hidden", byCustomer || byDay);
     if (customerGrid) customerGrid.classList.toggle("hidden", !byCustomer);
+    if (appointmentsGrid) appointmentsGrid.classList.toggle("hidden", !byDay);
     const archiveToggleHost = document.querySelector(".job-archive-toggle");
-    if (archiveToggleHost) archiveToggleHost.classList.toggle("hidden", byCustomer);
+    if (archiveToggleHost) archiveToggleHost.classList.toggle("hidden", byCustomer || byDay);
     if (byCustomer) {
       renderCustomerBoard();
+      return;
+    }
+    if (byDay) {
+      renderAppointments();
       return;
     }
     const showArchived = Boolean(state.showArchivedJobs);
@@ -2345,6 +2976,7 @@
       button.addEventListener("click", () => {
         state.billingFilter = button.dataset.billingFilter;
         renderBoard();
+        $("jobGrid").querySelector('[data-billing-filter][aria-pressed="true"]')?.focus?.({preventScroll:true});
       });
     });
     document.querySelectorAll("#jobGrid .reminder-chip[data-job-id]").forEach((button) => {
@@ -2359,6 +2991,7 @@
       toggle.addEventListener("click", () => {
         state.showArchivedJobs = !state.showArchivedJobs;
         renderBoard();
+        $("toggleArchivedJobs")?.focus?.({preventScroll:true});
       });
     }
 
@@ -2405,18 +3038,25 @@
       showBoard();
       return;
     }
-    if (selectedJobId !== id) timeSheetDrafts = [];
+    if (!selectedJobId) {
+      boardReturn = {
+        id, y: window.scrollY,
+        selector: state.boardMode === "customer" ? "#customerGrid button[data-job-id]"
+          : document.activeElement?.matches(".reminder-chip") ? ".reminder-chip" : ".job-swipe-front"
+      };
+    } else if (selectedJobId !== id) leaveWorkOrder();
+    if (selectedJobId !== id) timeSheetDrafts = workOrderDrafts.get(id)?.rows || [];
     selectedJobId = id;
     window.location.hash = `job/${encodeURIComponent(id)}`;
     boardView.classList.add("hidden");
     jobView.classList.remove("hidden");
     await renderJob();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (selectedJobId === id) window.scrollTo({ top: 0, behavior: "instant" });
   }
 
   // Two states, nothing else: on the clock or off it. Clocking out stops
   // billable time and leaves the job open — finishing the job is the separate
-  // Finish Project button further down the page.
+  // Finish invoice button further down the page.
   function timerControls(job) {
     if (job.status === "draft" || job.status === "clocked_out") {
       return `<button class="button button-green" data-timer-action="clock_in" type="button">Clock in</button>`;
@@ -2690,7 +3330,218 @@
       </ol>`;
   }
 
+  function rememberWorkOrder(id) {
+    readTimeSheetDrafts();
+    const fields = {};
+    for (const key of ["paymentAmountInput", "paymentNoteInput", "paymentMethodSelect", "paymentDateInput",
+      "reminderLabelInput", "reminderDateInput", "reminderMilesInput"]) {
+      if ($(key)) fields[key] = $(key).value;
+    }
+    const panels = Array.from(jobView.querySelectorAll("details"), el =>
+      [el.dataset.inspectGroup || el.className, el.hasAttribute("open")]);
+    const edits = [];
+    for (const row of jobView.querySelectorAll("[data-entry-id]")) {
+      for (const field of ["date", "start", "end"]) {
+        const input = row.querySelector("[data-session-" + field + "]");
+        if (input && input.value !== input.defaultValue) edits.push([row.dataset.entryId, field, input.value]);
+      }
+    }
+    workOrderDrafts.set(id, { fields, panels, edits, rows: timeSheetDrafts });
+  }
+
+  function restoreWorkOrder(id) {
+    const draft = workOrderDrafts.get(id);
+    if (!draft) return;
+    for (const [key, value] of Object.entries(draft.fields)) {
+      if ($(key) && $(key).value !== value && value != null) $(key).value = value;
+    }
+    const panels = new Map(draft.panels);
+    for (const el of jobView.querySelectorAll("details")) {
+      const key = el.dataset.inspectGroup || el.className;
+      if (panels.has(key)) el.toggleAttribute("open", panels.get(key));
+    }
+    for (const row of jobView.querySelectorAll("[data-entry-id]")) {
+      for (const [key, field, value] of draft.edits) {
+        const input = row.dataset.entryId === key && row.querySelector("[data-session-" + field + "]");
+        if (input) input.value = value;
+      }
+    }
+  }
+
+  // Match stable keys, never row offsets. Inserting a line above a button
+  // moves the document, so keep the control at the same viewport coordinate.
+  function captureJobFocus() {
+    const el = document.activeElement;
+    if (!el || !jobView.contains(el) || !el.getBoundingClientRect) return;
+    const y = el.getBoundingClientRect().top;
+    const rowSelector = "[data-inspect-id],[data-estimate-line],[data-entry-id],[data-draft-id]";
+    const row = el.closest(rowSelector);
+    const rowKey = row && ["inspectId","estimateLine","entryId","draftId"].find(key => key in row.dataset);
+    const keys = Object.keys(el.dataset);
+    const selection = el.selectionStart == null ? null : [el.selectionStart, el.selectionEnd];
+    return () => {
+      const next = el.id ? $(el.id) : keys.length && Array.from(jobView.querySelectorAll(el.localName)).find(other =>
+        keys.every(key => key === "timerAction" ? key in other.dataset : other.dataset[key] === el.dataset[key]) &&
+        (!rowKey || other.closest(rowSelector)?.dataset[rowKey] === row.dataset[rowKey]));
+      if (!next || next.disabled) return;
+      next.focus({preventScroll:true});
+      if (selection) next.setSelectionRange(...selection);
+      if (y >= 0 && y < window.innerHeight) window.scrollBy(0, next.getBoundingClientRect().top - y);
+    };
+  }
+
+  // ----------------------------------------------------------- work order tabs
+  //
+  // The work order is stacked tabs, one open at a time: tap an arrow and that
+  // section drops down, tap it again and it folds back up. The open tab's
+  // header sticks under the top bar while he scrolls through it, so the arrow
+  // is always one tap away. Every card is still rendered (closed tabs are
+  // only hidden), so autosave and every binding work exactly as before.
+
+  const JOB_TAB_KEYS = ["customer", "inspect", "document", "clock", "parts"];
+  // jobId -> the open tab ("" = all folded). Survives every redraw.
+  const openTabs = new Map();
+
+  function defaultTab(job) {
+    if (job.status === "in_progress" || job.status === "clocked_out") return "clock";
+    if (job.status === "invoiced" || job.status === "completed") return "document";
+    if (EXTRAS && job.jobType === "inspection" && !job.inspectionDoneAt && !job.inspectionSkipped
+      && !(job.estimate?.lines || []).length) return "inspect";
+    if (job.jobType || job.estimate) return "document";
+    return "clock";
+  }
+
+  function docMode(job) {
+    if (FLOW) return FLOW.documentMode(job);
+    return job.status === "invoiced" || !job.estimate || job.estimate.convertedAt ? "invoice" : "estimate";
+  }
+
+  function tabSection(key, title, summary, content, openKey) {
+    const open = openKey === key;
+    return `
+      <section class="wo-tab${open ? " is-open" : ""}" data-tab="${key}">
+        <h2 class="wo-tab-head">
+          <button class="wo-tab-toggle" type="button" data-tab-toggle="${key}" aria-expanded="${open}" aria-controls="wo-panel-${key}">
+            <span class="wo-tab-title">${escapeHtml(title)}</span>
+            <span class="wo-tab-summary">${escapeHtml(summary)}</span>
+            <span class="wo-tab-arrow" aria-hidden="true"></span>
+          </button>
+        </h2>
+        <div class="wo-tab-panel" id="wo-panel-${key}"${open ? "" : " hidden"}>${content}</div>
+      </section>`;
+  }
+
+  function tabSummary(job, key) {
+    if (key === "customer") {
+      return [job.customerName, vehicleName(job), job.vehicleOdometer ? `${job.vehicleOdometer} mi` : ""].filter(Boolean).join(" · ");
+    }
+    if (key === "inspect") {
+      if (EXTRAS && EXTRAS.hasInspection(job)) {
+        const sum = EXTRAS.inspectionSummary(job.inspection);
+        return `${sum.good} good · ${sum.fair} watch · ${sum.poor} need work`;
+      }
+      return job.inspectionSkipped ? "Skipped" : job.jobType === "inspection" ? "Ready to start" : "Optional";
+    }
+    if (key === "document") {
+      if (docMode(job) === "estimate") {
+        const estimate = job.estimate;
+        const lines = estimate?.lines || [];
+        if (!lines.length) return aiEstimateInFlight === job.id ? "AI is pricing it…" : "Not started";
+        const totals = estimateTotals(estimate);
+        if (estimate.status === "sent") return `Sent · waiting · ${money(totals.all.total)}`;
+        if (estimate.status === "responded") return `Answered · ${money(totals.approved.total)} approved`;
+        return `Draft · ${money(totals.all.total)}`;
+      }
+      if (job.status === "invoiced" && job.invoice) {
+        const owed = EXTRAS ? EXTRAS.invoiceBalance(job).balanceCents : (job.invoice.balanceDueCents ?? job.invoice.totalCents);
+        return owed > 0 ? `Filed · ${money(owed)} owed` : "Filed · paid";
+      }
+      return `Running · ${money(invoiceDraft(job).totalCents)}`;
+    }
+    if (key === "clock") {
+      const worked = duration(billableSeconds(job));
+      if (job.status === "in_progress") return `On the clock · ${worked}`;
+      if (job.status === "draft") return billableSeconds(job) ? `Not on the clock · ${worked}` : "Not started";
+      return `Off the clock · ${worked}`;
+    }
+    if (key === "parts") {
+      return `${job.receipts.length} receipt${job.receipts.length === 1 ? "" : "s"} · ${money(receiptTotal(job))}`;
+    }
+    return "";
+  }
+
+  function tabNext(job, key) {
+    if (job.status === "invoiced") return "";
+    const go = key === "customer"
+      ? (EXTRAS && job.jobType === "inspection" ? ["inspect", "Inspection"] : ["document", docMode(job) === "invoice" ? "Invoice" : "Estimate"])
+      : key === "clock" ? ["parts", "Parts & receipts"] : null;
+    return go ? `<div class="save-row tab-next"><button class="button button-quiet" type="button" data-tab-go="${go[0]}">Next: ${go[1]} →</button></div>` : "";
+  }
+
+  /** The Estimate | Invoice bubble at the top of the document tab. */
+  function docSwitchMarkup(job, mode) {
+    return `
+      <div class="doc-switch" role="group" aria-label="Document type">
+        <span class="doc-switch-label">Document</span>
+        <button class="doc-switch-option${mode === "estimate" ? " is-on" : ""}" type="button" data-doc-mode="estimate" aria-pressed="${mode === "estimate"}">Estimate</button>
+        <button class="doc-switch-option${mode === "invoice" ? " is-on" : ""}" type="button" data-doc-mode="invoice" aria-pressed="${mode === "invoice"}">Invoice</button>
+      </div>`;
+  }
+
+  /** Every other visit by this vehicle, newest first. Tap one to open it. */
+  function vehicleHistoryMarkup(job) {
+    if (!FLOW) return "";
+    const past = FLOW.vehicleHistory(state.jobs, job).slice(0, 12);
+    return `
+      <article class="content-card" id="vehicleHistoryCard">
+        <div class="card-heading">
+          <div>
+            <p class="eyebrow">Vehicle history</p>
+            <h2>${past.length ? `${past.length} other visit${past.length === 1 ? "" : "s"}` : "First visit"}</h2>
+          </div>
+        </div>
+        ${past.length ? `<ul class="vehicle-history">${past.map((other) => `
+          <li><button class="vehicle-history-row" type="button" data-open-job="${escapeHtml(other.id)}">
+            <strong>${calendarDate(other.createdAt)}</strong>
+            <span>${escapeHtml(String(other.agreedWork || "No work recorded").split("\n")[0].slice(0, 90))}</span>
+            <small>${[other.vehicleOdometer ? `${escapeHtml(other.vehicleOdometer)} mi` : "", escapeHtml(STATUS_COPY[other.status] || other.status || ""),
+              other.invoice?.totalCents ? money(other.invoice.totalCents) : ""].filter(Boolean).join(" · ")}</small>
+          </button></li>`).join("")}</ul>` : `<p class="history-empty">No other jobs on this vehicle yet.</p>`}
+      </article>`;
+  }
+
+  /** End of the inspection: what he recommends becomes the estimate. */
+  function recommendMarkup(job, locked) {
+    if (!FLOW || !EXTRAS || locked) return "";
+    const items = FLOW.recommendationItems(EXTRAS.normalizeInspection(job.inspection), job.recommendPicks || {});
+    const picked = items.filter((item) => item.picked).length;
+    return `
+      <article class="content-card recommend-card" id="recommendCard">
+        <div class="card-heading">
+          <div>
+            <p class="eyebrow">End of inspection</p>
+            <h2>What you recommend</h2>
+            <p>Tick what to quote now. The AI finds book time and a rough high-side part price; your settings add your labor % and parts markup.</p>
+          </div>
+        </div>
+        ${items.length ? `<ul class="recommend-list">${items.map((item) => `
+          <li><label class="recommend-item">
+            <input type="checkbox" data-recommend-pick="${escapeHtml(item.id)}" ${item.picked ? "checked" : ""}>
+            <span class="inspect-pill inspect-${item.rating} is-on">${item.rating === "poor" ? "Needs work" : "Watch"}</span>
+            <span>${escapeHtml(item.label)}${item.note ? ` — ${escapeHtml(item.note)}` : ""}</span>
+          </label></li>`).join("")}</ul>`
+          : `<p class="history-empty">Rate items "Needs work" or "Watch" above and they show up here.</p>`}
+        <label class="field field-wide"><span>Anything else to recommend?</span>
+          <textarea class="suggestions" id="recommendExtraInput" rows="2" placeholder="Rear main seal seeping, quote it with the clutch">${escapeHtml(job.recommendExtra || "")}</textarea></label>
+        <div class="save-row">
+          <button class="button button-gold" type="button" id="recommendButton" ${aiEstimateInFlight ? "disabled" : ""}>${aiEstimateInFlight === job.id ? "Pricing it…" : `Recommend${picked ? ` ${picked}` : ""} &amp; build the estimate`}</button>
+          ${EXTRAS.hasInspection(job) || job.inspectionSkipped ? "" : `<button class="button button-quiet" type="button" id="skipInspectionButton">Skip the inspection</button>`}
+        </div>
+      </article>`;
+  }
+
   async function renderJob() {
+    const version = ++renderVersion;
     const job = findJob(selectedJobId);
     if (!job) {
       showBoard();
@@ -2700,9 +3551,17 @@
     const timedSeconds = elapsedSeconds(job, "work");
     const adjustment = hoursMinutes(manualWorkSeconds(job));
     const receipts = await receiptMarkup(job);
+    if (version !== renderVersion || selectedJobId !== job.id) return;
+    const sameJob = jobView.dataset.jobId === job.id && !!flushOpenJobAutosave;
+    const restoreFocus = sameJob && captureJobFocus();
+    if (sameJob) rememberWorkOrder(job.id);
+    jobView.dataset.jobId = job.id;
     const locked = job.status === "invoiced";
     const draft = invoiceDraft(job);
 
+    const mode = docMode(job);
+    const openKey = openTabs.has(job.id) ? openTabs.get(job.id) : defaultTab(job);
+    const tab = (key, title, summary, content) => tabSection(key, title, summary, content, openKey);
     jobView.innerHTML = `
       <div class="job-hero">
         <button class="back-button" id="backButton" type="button">← All jobs</button>
@@ -2716,9 +3575,140 @@
           ${locked ? "" : `<button class="text-button" id="editDetailsShortcut" type="button">Edit details</button>`}
         </div>
       </div>
-
-      <div class="detail-layout">
-        <div class="detail-column">
+      <div class="wo-tabs" id="workOrderTabs">
+      ${tab("customer", "Customer & vehicle", tabSummary(job, "customer"), `
+          <article class="content-card" id="jobDetailsCard">
+            <div class="card-heading">
+              <div>
+                <p class="eyebrow">Work order details</p>
+                <h2>Customer &amp; vehicle</h2>
+                <p>Every line here can be corrected — name, caller's number, email, vehicle, or plate.</p>
+              </div>
+              ${locked ? "" : `<div class="card-cta"><button class="button button-quiet" type="button" data-edit-toggle="jobDetailsCard">Edit</button></div>`}
+            </div>
+            <div class="edit-read">
+              <div class="detail-readout">
+                <div class="readout-row"><span class="detail-label">Customer</span><strong>${escapeHtml(job.customerName || "Not entered")}</strong></div>
+                <div class="readout-row"><span class="detail-label">Phone</span><strong>${escapeHtml(job.customerPhone || "Not entered")}</strong></div>
+                <div class="readout-row"><span class="detail-label">Email</span><strong>${escapeHtml(job.customerEmail || "Not entered")}</strong></div>
+                <div class="readout-row"><span class="detail-label">Vehicle</span><strong>${escapeHtml(vehicleName(job) || "Not entered")}</strong></div>
+                <div class="readout-row"><span class="detail-label">Plate</span><strong>${escapeHtml(job.vehiclePlate || "Not entered")}</strong></div>
+                ${extra("vehicleExtrasReadout", job)}
+                <div class="readout-row"><span class="detail-label">Hourly rate</span><strong>${money(job.laborRateCents)}</strong></div>
+              </div>
+            </div>
+            ${locked ? "" : `
+              <div class="edit-form" id="jobDetailsFields">
+                <div class="form-grid">
+                  <label class="field field-wide">
+                    <span>${requiredStar("Customer name")}</span>
+                    <input data-job-field="customerName" autocomplete="name" value="${escapeHtml(job.customerName || "")}">
+                  </label>
+                  <label class="field field-wide">
+                    <span>Caller / phone</span>
+                    <input data-job-field="customerPhone" type="tel" inputmode="tel" value="${escapeHtml(job.customerPhone || "")}" placeholder="406 555 0147">
+                  </label>
+                  <label class="field field-wide">
+                    <span>Email</span>
+                    <input data-job-field="customerEmail" type="email" inputmode="email" value="${escapeHtml(job.customerEmail || "")}">
+                  </label>
+                </div>
+                <div class="form-grid vehicle-grid">
+                  <label class="field">
+                    <span>Year</span>
+                    <input data-job-field="vehicleYear" inputmode="numeric" maxlength="4" value="${escapeHtml(job.vehicleYear || "")}" placeholder="2018">
+                  </label>
+                  <label class="field">
+                    <span>${requiredStar("Make")}</span>
+                    <input data-job-field="vehicleMake" value="${escapeHtml(job.vehicleMake || "")}" placeholder="Ford">
+                  </label>
+                  <label class="field">
+                    <span>${requiredStar("Model")}</span>
+                    <input data-job-field="vehicleModel" value="${escapeHtml(job.vehicleModel || "")}" placeholder="F-150">
+                  </label>
+                  <label class="field">
+                    <span>Plate</span>
+                    <input data-job-field="vehiclePlate" autocapitalize="characters" value="${escapeHtml(job.vehiclePlate || "")}" placeholder="Add it later">
+                  </label>
+                  ${extra("vehicleExtrasFields", job)}
+                </div>
+                <p class="time-edit-note">The hourly rate lives with the labor total in the Job timer card above, so there is only ever one of it.</p>
+                <div class="save-row">
+                  <button class="button button-quiet" id="saveDetailsButton" type="button">Save details</button>
+                </div>
+                <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>
+              </div>`}
+          </article>
+          ${vehicleHistoryMarkup(job)}
+          ${tabNext(job, "customer")}
+      `)}
+      ${EXTRAS ? tab("inspect", "Inspection", tabSummary(job, "inspect"), `
+          ${extra("inspectionCard", job, locked)}
+          ${recommendMarkup(job, locked)}
+      `) : ""}
+      ${tab("document", mode === "invoice" ? "Invoice" : "Estimate", tabSummary(job, "document"), `
+          ${docSwitchMarkup(job, mode)}
+          <article class="content-card" id="agreedWorkCard">
+            <div class="card-heading">
+              <div>
+                <p class="eyebrow">Approved scope</p>
+                <h2>Agreed work</h2>
+              </div>
+              ${locked ? "" : `<div class="card-cta"><button class="button button-quiet" type="button" data-edit-toggle="agreedWorkCard">Edit</button></div>`}
+            </div>
+            <div class="edit-read">
+              <p class="work-copy">${escapeHtml(job.agreedWork || "No agreed work recorded yet.")}</p>
+            </div>
+            ${locked ? "" : `
+              <div class="edit-form">
+                <label class="field field-wide">
+                  <span>${requiredStar("Work description")}</span>
+                  <textarea class="suggestions" id="agreedWorkInput" rows="4" placeholder="Diagnose no-start condition and replace the agreed failed component.">${escapeHtml(job.agreedWork || "")}</textarea>
+                </label>
+                <div class="save-row">
+                  <button class="button button-quiet" id="saveAgreedWorkButton" type="button">Save agreed work</button>
+                </div>
+                <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>
+              </div>`}
+          </article>
+          ${mode === "estimate" ? estimateMarkup(job, locked) : `
+          ${job.status !== "invoiced" ? `
+            <article class="content-card invoice-card">
+              <div class="card-heading">
+                <div>
+                  <p class="eyebrow">Invoice at capture</p>
+                  <h2>${job.status === "completed" ? "Ready to bill" : "Running invoice"}</h2>
+                  <p>Receipt photos roll into parts the moment you file them. Finish invoice files the invoice so you can share it for payment.</p>
+                </div>
+              </div>
+              <div id="runningInvoiceFigures">${runningInvoiceFigures(job, draft)}</div>
+              <div class="form-grid invoice-terms">
+                <label class="field"><span>Shop supplies % of labor</span><input id="invoiceSuppliesInput" inputmode="decimal" value="${escapeHtml(String(percentOf(job.shopSuppliesPct)))}"></label>
+                <label class="field"><span>Sales tax %</span><input id="invoiceTaxInput" inputmode="decimal" value="${escapeHtml(String(percentOf(job.taxRatePct)))}"></label>
+                ${extra("discountFields", job)}
+              </div>
+              ${extra("profitBlock", job, draft)}
+              ${job.status === "completed" ? `<button class="button button-gold" id="createInvoiceButton" type="button">Create & share invoice</button>` : ""}
+            </article>` : ""}
+          ${invoiceMarkup(job)}
+          ${extra("paymentsCard", job)}
+          ${job.estimate || !locked ? `<details class="doc-estimate-record"><summary>${job.estimate ? "The estimate it came from, and deposit" : "Deposit"}</summary>${estimateMarkup(job, locked)}</details>` : ""}
+          `}
+          <article class="content-card">
+            <div class="card-heading">
+              <div>
+                <p class="eyebrow">Professional notes</p>
+                <h2>Mechanic's suggestions</h2>
+                <p>Your opinion and recommended next steps print on the invoice.</p>
+              </div>
+            </div>
+            <textarea class="suggestions" id="suggestionsInput" ${locked ? "disabled" : ""} placeholder="Example: Front brake pads are nearing replacement thickness. Recheck within 3,000 miles.">${escapeHtml(job.suggestions || "")}</textarea>
+            ${locked ? "" : `<div class="save-row"><button class="button button-quiet" id="saveSuggestionsButton" type="button">Save suggestions</button></div>
+              <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>`}
+          </article>
+          ${extra("remindersCard", job)}
+      `)}
+      ${tab("clock", "Clock", tabSummary(job, "clock"), `
           <article class="content-card">
             <div class="card-heading">
               <div>
@@ -2801,98 +3791,9 @@
               ${clockHistoryMarkup(job)}
             </div>
           </article>
-
-          <article class="content-card" id="jobDetailsCard">
-            <div class="card-heading">
-              <div>
-                <p class="eyebrow">Work order details</p>
-                <h2>Customer &amp; vehicle</h2>
-                <p>Every line here can be corrected — name, caller's number, email, vehicle, or plate.</p>
-              </div>
-              ${locked ? "" : `<div class="card-cta"><button class="button button-quiet" type="button" data-edit-toggle="jobDetailsCard">Edit</button></div>`}
-            </div>
-            <div class="edit-read">
-              <div class="detail-readout">
-                <div class="readout-row"><span class="detail-label">Customer</span><strong>${escapeHtml(job.customerName || "Not entered")}</strong></div>
-                <div class="readout-row"><span class="detail-label">Phone</span><strong>${escapeHtml(job.customerPhone || "Not entered")}</strong></div>
-                <div class="readout-row"><span class="detail-label">Email</span><strong>${escapeHtml(job.customerEmail || "Not entered")}</strong></div>
-                <div class="readout-row"><span class="detail-label">Vehicle</span><strong>${escapeHtml(vehicleName(job) || "Not entered")}</strong></div>
-                <div class="readout-row"><span class="detail-label">Plate</span><strong>${escapeHtml(job.vehiclePlate || "Not entered")}</strong></div>
-                ${extra("vehicleExtrasReadout", job)}
-                <div class="readout-row"><span class="detail-label">Hourly rate</span><strong>${money(job.laborRateCents)}</strong></div>
-              </div>
-            </div>
-            ${locked ? "" : `
-              <div class="edit-form" id="jobDetailsFields">
-                <div class="form-grid">
-                  <label class="field field-wide">
-                    <span>${requiredStar("Customer name")}</span>
-                    <input data-job-field="customerName" autocomplete="name" value="${escapeHtml(job.customerName || "")}">
-                  </label>
-                  <label class="field field-wide">
-                    <span>Caller / phone</span>
-                    <input data-job-field="customerPhone" type="tel" inputmode="tel" value="${escapeHtml(job.customerPhone || "")}" placeholder="406 555 0147">
-                  </label>
-                  <label class="field field-wide">
-                    <span>Email</span>
-                    <input data-job-field="customerEmail" type="email" inputmode="email" value="${escapeHtml(job.customerEmail || "")}">
-                  </label>
-                </div>
-                <div class="form-grid vehicle-grid">
-                  <label class="field">
-                    <span>Year</span>
-                    <input data-job-field="vehicleYear" inputmode="numeric" maxlength="4" value="${escapeHtml(job.vehicleYear || "")}" placeholder="2018">
-                  </label>
-                  <label class="field">
-                    <span>${requiredStar("Make")}</span>
-                    <input data-job-field="vehicleMake" value="${escapeHtml(job.vehicleMake || "")}" placeholder="Ford">
-                  </label>
-                  <label class="field">
-                    <span>${requiredStar("Model")}</span>
-                    <input data-job-field="vehicleModel" value="${escapeHtml(job.vehicleModel || "")}" placeholder="F-150">
-                  </label>
-                  <label class="field">
-                    <span>Plate</span>
-                    <input data-job-field="vehiclePlate" autocapitalize="characters" value="${escapeHtml(job.vehiclePlate || "")}" placeholder="Add it later">
-                  </label>
-                  ${extra("vehicleExtrasFields", job)}
-                </div>
-                <p class="time-edit-note">The hourly rate lives with the labor total in the Job timer card above, so there is only ever one of it.</p>
-                <div class="save-row">
-                  <button class="button button-quiet" id="saveDetailsButton" type="button">Save details</button>
-                </div>
-                <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>
-              </div>`}
-          </article>
-
-          ${extra("inspectionCard", job, locked)}
-
-          ${estimateMarkup(job, locked)}
-
-          <article class="content-card" id="agreedWorkCard">
-            <div class="card-heading">
-              <div>
-                <p class="eyebrow">Approved scope</p>
-                <h2>Agreed work</h2>
-              </div>
-              ${locked ? "" : `<div class="card-cta"><button class="button button-quiet" type="button" data-edit-toggle="agreedWorkCard">Edit</button></div>`}
-            </div>
-            <div class="edit-read">
-              <p class="work-copy">${escapeHtml(job.agreedWork || "No agreed work recorded yet.")}</p>
-            </div>
-            ${locked ? "" : `
-              <div class="edit-form">
-                <label class="field field-wide">
-                  <span>${requiredStar("Work description")}</span>
-                  <textarea class="suggestions" id="agreedWorkInput" rows="4" placeholder="Diagnose no-start condition and replace the agreed failed component.">${escapeHtml(job.agreedWork || "")}</textarea>
-                </label>
-                <div class="save-row">
-                  <button class="button button-quiet" id="saveAgreedWorkButton" type="button">Save agreed work</button>
-                </div>
-                <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>
-              </div>`}
-          </article>
-
+          ${tabNext(job, "clock")}
+      `)}
+      ${tab("parts", "Parts & receipts", tabSummary(job, "parts"), `
           <article class="content-card">
             <div class="card-heading">
               <div>
@@ -2903,24 +3804,6 @@
             </div>
             ${materialsMarkup(job, locked)}
           </article>
-
-          <article class="content-card">
-            <div class="card-heading">
-              <div>
-                <p class="eyebrow">Professional notes</p>
-                <h2>Mechanic's suggestions</h2>
-                <p>Your opinion and recommended next steps print on the invoice.</p>
-              </div>
-            </div>
-            <textarea class="suggestions" id="suggestionsInput" ${locked ? "disabled" : ""} placeholder="Example: Front brake pads are nearing replacement thickness. Recheck within 3,000 miles.">${escapeHtml(job.suggestions || "")}</textarea>
-            ${locked ? "" : `<div class="save-row"><button class="button button-quiet" id="saveSuggestionsButton" type="button">Save suggestions</button></div>
-              <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>`}
-          </article>
-
-          ${extra("remindersCard", job)}
-        </div>
-
-        <aside class="detail-column">
           <article class="content-card">
             <div class="card-heading">
               <div>
@@ -2940,56 +3823,51 @@
               <div class="save-row">
                 <button class="button button-gold" id="saveReceiptFolderButton" type="button">Save receipt folder</button>
               </div>
-              <p class="time-edit-note">Tap away or scroll to auto-save vendor, receipt parts, amount, and +/-. Stars (*) required before Finish Project.</p>
+              <p class="time-edit-note">Tap away or scroll to auto-save vendor, receipt parts, amount, and +/-. Stars (*) required before Finish invoice.</p>
             `}
           </article>
-
-          ${job.status !== "invoiced" ? `
-            <article class="content-card invoice-card">
-              <div class="card-heading">
-                <div>
-                  <p class="eyebrow">Invoice at capture</p>
-                  <h2>${job.status === "completed" ? "Ready to bill" : "Running invoice"}</h2>
-                  <p>Receipt photos roll into parts the moment you file them. Finish Project files the invoice so you can share it for payment.</p>
-                </div>
-              </div>
-              <div id="runningInvoiceFigures">${runningInvoiceFigures(job, draft)}</div>
-              <div class="form-grid invoice-terms">
-                <label class="field"><span>Shop supplies % of labor</span><input id="invoiceSuppliesInput" inputmode="decimal" value="${escapeHtml(String(percentOf(job.shopSuppliesPct)))}"></label>
-                <label class="field"><span>Sales tax %</span><input id="invoiceTaxInput" inputmode="decimal" value="${escapeHtml(String(percentOf(job.taxRatePct)))}"></label>
-                ${extra("discountFields", job)}
-              </div>
-              ${extra("profitBlock", job, draft)}
-              ${job.status === "completed" ? `<button class="button button-gold" id="createInvoiceButton" type="button">Create & share invoice</button>` : ""}
-            </article>` : ""}
-
-          ${invoiceMarkup(job)}
-          ${extra("paymentsCard", job)}
-        </aside>
+      `)}
       </div>
 
       <section class="clock-out-zone">
         <div>
           <p class="eyebrow">Bottom of work order</p>
-          <h3>${job.status === "invoiced" ? "Invoice filed." : job.status === "completed" ? "Job clock is closed." : "Finished with the vehicle?"}</h3>
+          <h3>${job.status === "invoiced" ? "Invoice can be sent." : job.status === "completed" ? "Job clock is closed." : "Finished with the vehicle?"}</h3>
           <p>${job.status === "invoiced"
-            ? "The invoice is filed and the customer can open it on their link. Need to change something? Unsubmit it — the job reopens clocked out and every field unlocks, then Finish Project files it again."
+            ? "The invoice is filed and the customer can open it on their link. Need to change something? Unsubmit it — the job reopens clocked out and every field unlocks, then Finish invoice files it again."
             : job.status === "draft"
-              ? "Clock in first so the invoice receives an accurate labor total."
-              : "Finish Project closes the timer and files the invoice so you can get paid. Clocking out for the day doesn't affect it — come back, clock in again, and hit Finish Project when the job is actually done."}</p>
+              ? "No time clocked yet. Finish invoice still works: it checks every box and tells you exactly what is missing."
+              : "Finish invoice closes the timer and files the invoice so you can get paid. Clocking out for the day doesn't affect it — come back, clock in again, and hit Finish invoice when the job is actually done."}</p>
         </div>
         <div class="card-cta">
           ${job.status === "invoiced"
             ? `<button class="button button-quiet unsubmit-button" data-unsubmit-invoice type="button">Unsubmit invoice</button>`
             : `<button class="button button-talk hidden" id="finishReviewButton" type="button"><span aria-hidden="true">💬</span> Ask Anya to finish your invoice</button>
           <button class="button button-voice" id="voiceFinishButton" type="button" ${job.status === "in_progress" || job.status === "clocked_out" ? "" : "disabled"}><span aria-hidden="true">🎙</span> Close it by voice</button>
-          <button class="button button-red" id="clockOutButton" type="button" ${job.status === "in_progress" || job.status === "clocked_out" ? "" : "disabled"}>Finish Project</button>`}
+          <button class="button button-red" id="clockOutButton" type="button">Finish invoice</button>`}
         </div>
       </section>`;
 
+    restoreWorkOrder(job.id);
     bindJobEvents(job);
     updateLiveTimer();
+    if (restoreFocus) restoreFocus();
   }
+
+  // iOS can shrink only the visual viewport when the keyboard appears.
+  function keepEditorVisible() {
+    const field = document.activeElement;
+    if (!field?.matches("input,textarea,select") || !jobView.contains(field)) return;
+    const viewport = window.visualViewport;
+    const top = (viewport?.offsetTop || 0) + (document.querySelector(".topbar")?.offsetHeight || 0);
+    const bottom = (viewport?.offsetTop || 0) + (viewport?.height || window.innerHeight);
+    const box = field.getBoundingClientRect();
+    if (box.bottom > bottom - 8 || box.top < top + 8) {
+      window.scrollBy(0, (box.top + box.bottom - top - bottom) / 2);
+    }
+  }
+  window.visualViewport?.addEventListener("resize", keepEditorVisible);
+  window.addEventListener("resize", keepEditorVisible);
 
   let flushOpenJobAutosave = null;
   let scrollAutosaveTimer = null;
@@ -3009,8 +3887,200 @@
     }, 0);
   });
 
+  // ------------------------------------------------------ tabs and documents
+
+  function topbarHeight() {
+    return document.querySelector(".topbar")?.offsetHeight || 0;
+  }
+
+  function setOpenTab(job, key, { toggle = false, scroll = false } = {}) {
+    if (typeof flushOpenJobAutosave === "function") flushOpenJobAutosave();
+    const current = openTabs.has(job.id) ? openTabs.get(job.id) : defaultTab(job);
+    const next = toggle && current === key ? "" : key;
+    openTabs.set(job.id, next);
+    for (const section of jobView.querySelectorAll(".wo-tab")) {
+      const open = section.dataset.tab === next;
+      section.classList.toggle("is-open", open);
+      section.querySelector(".wo-tab-toggle")?.setAttribute("aria-expanded", String(open));
+      const panel = section.querySelector(".wo-tab-panel");
+      if (panel) panel.hidden = !open;
+    }
+    const section = next && jobView.querySelector(`.wo-tab[data-tab="${next}"]`);
+    if (!section?.getBoundingClientRect) return;
+    // Folding the tab above can pull this one's header off the top of the
+    // screen. Bring it back under the bar so the arrow stays at his thumb.
+    const top = section.getBoundingClientRect().top - topbarHeight() - 8;
+    if (scroll || top < 0) window.scrollBy?.({ top, behavior: scroll ? "smooth" : "auto" });
+  }
+
+  /** Opens whichever tab holds this element (for jumps to a field). */
+  function revealInTab(el) {
+    const section = el?.closest?.(".wo-tab");
+    const job = findJob(selectedJobId);
+    if (section && job && !section.classList.contains("is-open")) setOpenTab(job, section.dataset.tab);
+  }
+
+  function askDocSwitch(job, want) {
+    const dialog = $("docSwitchDialog");
+    if (!dialog?.showModal) return want === "invoice" ? convertToInvoice(job) : backToEstimate(job);
+    const toInvoice = want === "invoice";
+    const lines = job.estimate?.lines || [];
+    $("docSwitchTitle").textContent = toInvoice ? "Convert this estimate to an invoice?" : "Switch back to the estimate?";
+    $("docSwitchBody").textContent = toInvoice
+      ? !lines.length
+        ? "Nothing is on the estimate yet. The invoice bills from the clock, parts and receipts."
+        : job.estimate.status === "responded"
+          ? "The lines the customer approved go on the invoice. You can switch back to the estimate later."
+          : job.estimate.status === "sent"
+            ? "Every line goes on the invoice and the link you sent stops working. You can switch back later."
+            : "Every line on the estimate goes on the invoice. You can switch back to the estimate later."
+      : job.status === "invoiced"
+        ? "The filed invoice comes off the customer's portal until you file it again. Your clock, receipts and payments stay."
+        : "Your clock and receipts stay. The estimate lines come back off the invoice so you can change them.";
+    const confirm = $("docSwitchConfirm");
+    confirm.textContent = toInvoice ? "Convert" : "Switch to estimate";
+    confirm.onclick = () => {
+      dialog.close();
+      if (toInvoice) convertToInvoice(job);
+      else backToEstimate(job);
+    };
+    dialog.showModal();
+  }
+
+  function convertToInvoice(job) {
+    if (typeof flushOpenJobAutosave === "function") flushOpenJobAutosave();
+    const estimate = job.estimate;
+    if (estimate?.lines?.length && !estimate.convertedAt) {
+      if (estimate.status === "sent") {
+        // He has the customer's word another way. The link they hold would
+        // otherwise let them answer an estimate that is already the bill.
+        estimate.status = "draft";
+        estimate.token = "";
+        estimate.lines.forEach((line) => { line.decision = "pending"; });
+      }
+      convertEstimate(job, { allLines: estimate.status !== "responded" });
+    }
+    job.documentMode = "invoice";
+    openTabs.set(job.id, "document");
+    queueJobSync(job);
+    void renderJob();
+    notify("It's an invoice now. Switch back to Estimate any time.");
+  }
+
+  function backToEstimate(job) {
+    if (typeof flushOpenJobAutosave === "function") flushOpenJobAutosave();
+    if (job.status === "invoiced") reopenInvoice(job);
+    const estimate = ensureEstimate(job);
+    if (estimate.convertedAt) {
+      // Take the estimate's lines back off the invoice so they can change.
+      if (job.flatLaborFromEstimate) {
+        job.laborAmountCents = null;
+        job.flatLaborFromEstimate = false;
+      }
+      job.quotedLines = [];
+      if (estimate.appliedScope) {
+        job.agreedWork = String(job.agreedWork || "").replace(estimate.appliedScope, "").replace(/\n{2,}/g, "\n").trim();
+        estimate.appliedScope = "";
+      }
+      estimate.convertedAt = null;
+    }
+    job.documentMode = "estimate";
+    openTabs.set(job.id, "document");
+    queueJobSync(job);
+    void renderJob();
+    notify(estimate.status === "responded"
+      ? "Back on the estimate. Tap Change & resend to edit what the customer signed."
+      : "Back on the estimate.");
+  }
+
+  /** Inspection picks → AI book time and rough part prices → the estimate. */
+  async function recommendToEstimate(job) {
+    if (typeof flushOpenJobAutosave === "function") flushOpenJobAutosave();
+    const items = FLOW.recommendationItems(EXTRAS.normalizeInspection(job.inspection), job.recommendPicks || {})
+      .filter((item) => item.picked);
+    const work = FLOW.recommendationWork(items, job.recommendExtra || "");
+    if (!work) {
+      notify("Tick at least one item, or type what you recommend.", true);
+      return;
+    }
+    const estimate = ensureEstimate(job);
+    if (estimate.status !== "draft") {
+      notify("The estimate is with the customer. Pull it back to edit before adding to it.", true);
+      return;
+    }
+    job.inspectionDoneAt = job.inspectionDoneAt || new Date().toISOString();
+    job.documentMode = "estimate";
+    openTabs.set(job.id, "document");
+    queueJobSync(job);
+    const priced = await requestAiEstimate(job, { work, batch: "inspection" });
+    if (!priced) {
+      // No AI (offline, or not switched on for this shop): each pick still
+      // lands as a line for him to price by hand. A sync during the wait can
+      // swap in a fresh copy of the job, so write to the live one.
+      job = findJob(job.id) || job;
+      const live = ensureEstimate(job);
+      if (live.status !== "draft") return;
+      for (const line of work.split("\n").map((text) => text.trim()).filter(Boolean)) {
+        if (live.lines.some((existing) => existing.description === line)) continue;
+        live.lines.push({
+          id: uid(), kind: "labor", description: line.slice(0, 300), quantity: 0,
+          unitCents: Math.round(Number(job.laborRateCents) || 0), rateFromJob: true, decision: "pending"
+        });
+      }
+      queueJobSync(job);
+      notify("Added to the estimate. Put in the hours and parts yourself, or try the AI again with signal.");
+    }
+    void renderJob();
+  }
+
+  function bindTabEvents(job) {
+    for (const button of jobView.querySelectorAll("[data-tab-toggle]")) {
+      button.addEventListener("click", () => setOpenTab(job, button.dataset.tabToggle, { toggle: true }));
+    }
+    for (const button of jobView.querySelectorAll("[data-tab-go]")) {
+      button.addEventListener("click", () => setOpenTab(job, button.dataset.tabGo, { scroll: true }));
+    }
+    for (const button of jobView.querySelectorAll("[data-doc-mode]")) {
+      button.addEventListener("click", () => {
+        if (button.dataset.docMode !== docMode(job)) askDocSwitch(job, button.dataset.docMode);
+      });
+    }
+    for (const button of jobView.querySelectorAll("[data-open-job]")) {
+      button.addEventListener("click", () => void openJob(button.dataset.openJob));
+    }
+    for (const box of jobView.querySelectorAll("[data-recommend-pick]")) {
+      box.addEventListener("change", () => {
+        job.recommendPicks = { ...(job.recommendPicks || {}), [box.dataset.recommendPick]: box.checked };
+        queueJobSync(job);
+        const count = jobView.querySelectorAll("[data-recommend-pick]:checked").length;
+        const button = $("recommendButton");
+        if (button && !button.disabled) button.innerHTML = `Recommend${count ? ` ${count}` : ""} &amp; build the estimate`;
+      });
+    }
+    $("recommendExtraInput")?.addEventListener("change", (event) => {
+      job.recommendExtra = String(event.target.value || "").slice(0, 1200);
+      queueJobSync(job);
+    });
+    $("recommendButton")?.addEventListener("click", () => void recommendToEstimate(job));
+    $("estimateDocButton")?.addEventListener("click", () => {
+      if (typeof flushOpenJobAutosave === "function") flushOpenJobAutosave();
+      const live = findJob(job.id) || job;
+      const html = shopDocumentHtml(live, "estimate");
+      downloadBlob(new Blob([html], { type: "text/html" }), `${withPrefix(live.id, "EST")}.html`);
+      notify("Estimate downloaded. Open it to print, save as PDF or send.");
+    });
+    $("skipInspectionButton")?.addEventListener("click", () => {
+      job.inspectionSkipped = true;
+      if (!job.documentMode && !job.estimate) job.documentMode = "estimate";
+      openTabs.set(job.id, "document");
+      queueJobSync(job);
+      void renderJob();
+    });
+  }
+
   function bindJobEvents(job) {
     bindEstimateEvents(job);
+    bindTabEvents(job);
     if (EXTRAS) {
       EXTRAS.bind(jobView, job, {
         save: (target) => queueJobSync(target),
@@ -3059,8 +4129,8 @@
       };
       // Odometer and unit # only exist when shop-extras.js drew them; a page
       // without those inputs must not read their absence as a wipe.
-      for (const name of ["vehicleOdometer", "vehicleUnit"]) {
-        if (panel.querySelector(`[data-job-field="${name}"]`)) next[name] = read(name);
+      for (const name of ["vehicleOdometer", "vehicleUnit", "vehicleVin"]) {
+        if (panel.querySelector(`[data-job-field="${name}"]`)) next[name] = name === "vehicleVin" ? read(name).replace(/\s+/g, "").toUpperCase().slice(0, 17) : read(name);
       }
       const changed = Object.entries(next).some(([key, value]) => String(job[key] || "") !== value);
       if (!changed) return false;
@@ -3221,7 +4291,6 @@
     flushOpenJobAutosave = () => flushJobAutosave();
 
     $("backButton").addEventListener("click", () => {
-      flushJobAutosave();
       showBoard();
     });
     document.querySelectorAll("[data-timer-action]").forEach((button) => {
@@ -3244,12 +4313,7 @@
         persistEstimate(job);
         persistDeposit(job);
         persistInvoiceTerms(job);
-        const blocked = jobReadyForInvoice(job);
-        if (blocked) {
-          notify(blocked, true);
-          return;
-        }
-        timerAction(job, "finish");
+        openFinishCheck(job);
       });
     }
 
@@ -3326,6 +4390,7 @@
         const card = $("jobDetailsCard");
         const toggle = document.querySelector('[data-edit-toggle="jobDetailsCard"]');
         if (!card || !toggle) return;
+        revealInTab(card);
         if (!card.classList.contains("is-editing")) toggle.click();
         card.scrollIntoView?.({ behavior: "smooth", block: "start" });
       });
@@ -3712,7 +4777,7 @@
       createInvoiceButton.addEventListener("click", async () => {
         flushJobAutosave();
         createInvoice(job);
-        await shareInvoice(job);
+        if (await shareInvoice(job)) offerStripeLink(job);
       });
     }
 
@@ -3726,7 +4791,10 @@
       if (await shareInvoice(job)) offerStripeLink(job);
     });
     const stripeLinkButton = $("stripeLinkButton");
-    if (stripeLinkButton) stripeLinkButton.addEventListener("click", () => sendStripeLink(job, stripeLinkButton));
+    if (stripeLinkButton) stripeLinkButton.addEventListener("click", async () => {
+      if (!(await cardPaymentsConnected())) return offerPaymentAccount(job);
+      sendStripeLink(job, stripeLinkButton);
+    });
 
     const emailInvoiceButton = $("emailInvoiceButton");
     if (emailInvoiceButton) emailInvoiceButton.addEventListener("click", () => prepareEmail(job));
@@ -3750,7 +4818,7 @@
     // Both the filed-invoice card and the bottom of the work order carry one.
     document.querySelectorAll("[data-unsubmit-invoice]").forEach((button) => {
       button.addEventListener("click", () => {
-        if (!window.confirm("Unsubmit this invoice? The job reopens clocked out, it leaves the customer's view, and every field unlocks. You file it again with Finish Project.")) return;
+        if (!window.confirm("Unsubmit this invoice? The job reopens clocked out, it leaves the customer's view, and every field unlocks. You file it again with Finish invoice.")) return;
         reopenInvoice(job);
       });
     });
@@ -3870,7 +4938,7 @@
     }
 
     // Hand-entered work on a job that was never clocked into leaves it off the
-    // clock, not still a draft — that is what enables Finish Project.
+    // clock, not still a draft — that is what enables Finish invoice.
     if (job.status === "draft") job.status = "clocked_out";
     syncStartedAt(job);
     if (job.invoice) job.invoice = invoiceDraft(job);
@@ -3931,7 +4999,7 @@
       job.status = "clocked_out";
       logClockEvent(job, "clock_out", now);
       notify("Clocked out. Billable time is stopped — clock back in whenever.");
-    } else if (action === "finish" && (onTheClock || job.status === "clocked_out")) {
+    } else if (action === "finish" && (onTheClock || job.status === "clocked_out" || job.status === "draft")) {
       // Voice already read the job back and heard an explicit yes.
       if (!skipConfirm && !window.confirm("Finish this project, close the timer, and file the invoice for payment?")) return;
       // Finishing while still on the clock is also a clock out, and it is
@@ -3946,7 +5014,7 @@
       job.eventHistory.push({ id: uid(), action: "finished", occurredAt: now });
       const invoice = upsertInvoice(job);
       renderJob();
-      notify(`${invoice.invoiceNumber} filed — share it to get paid.`);
+      notify(`${invoice.invoiceNumber}: invoice can be sent. Tap Share invoice.`);
       return;
     } else {
       notify("That timer action is not available right now.", true);
@@ -4022,6 +5090,10 @@
       vehicleMake: String(data.get("vehicleMake") || ""),
       vehicleModel: String(data.get("vehicleModel") || ""),
       vehiclePlate: String(data.get("vehiclePlate") || ""),
+      vehicleVin: String(data.get("vehicleVin") || ""),
+      vehicleOdometer: String(data.get("vehicleOdometer") || ""),
+      jobType: String(data.get("jobType") || ""),
+      inspectionKind: String(data.get("inspectionKind") || ""),
       agreedWork: String(data.get("agreedWork") || ""),
       laborRate: String(data.get("laborRate") || ""),
       materials,
@@ -4089,8 +5161,14 @@
   }
 
   function focusJobField(name) {
-    const field = jobForm.querySelector(`[name="${name}"]`);
+    let field = jobForm.querySelector(`[name="${name}"]`);
     if (!field) return;
+    if (name === "customerName") {
+      field = $("customerFirst") || field;
+      showCarFields();
+    }
+    const step = field.closest?.("[data-step]");
+    if (step) showWizardStep(Number(step.dataset.step));
     field.focus?.();
     field.scrollIntoView?.({ block: "center" });
   }
@@ -4103,6 +5181,10 @@
     setField(jobForm, "vehicleMake", draft.vehicleMake || "");
     setField(jobForm, "vehicleModel", draft.vehicleModel || "");
     setField(jobForm, "vehiclePlate", draft.vehiclePlate || "");
+    setField(jobForm, "vehicleVin", draft.vehicleVin || "");
+    setField(jobForm, "vehicleOdometer", draft.vehicleOdometer || "");
+    setField(jobForm, "jobType", draft.jobType || "");
+    setField(jobForm, "inspectionKind", draft.inspectionKind || "");
     setField(jobForm, "agreedWork", draft.agreedWork || "");
     setField(jobForm, "laborRate", draft.laborRate || "");
     agentNotes = Array.isArray(draft.agentNotes) ? [...draft.agentNotes] : [];
@@ -4124,9 +5206,144 @@
     }
     $("jobFormError").classList.add("hidden");
     setJobDraftState(draft ? "draft" : "idle");
+    jobForm.classList.remove("wizard-all");
     renderCarPicker();
+    showCarFields();
+    syncNameParts();
+    applyJobType(String(new FormData(jobForm).get("jobType") || ""));
+    renderWizardRates();
+    showWizardStep(1);
     jobDialog.showModal();
   }
+
+  // ------------------------------------------------------------ the wizard
+  //
+  // Three steps, one question each: who and what car, repair or inspection,
+  // then the work and the rate. Every field keeps its name, so Anya, the
+  // draft autosave and the submit handler read the form exactly as before.
+
+  function showWizardStep(step) {
+    for (const section of jobForm.querySelectorAll("[data-step]")) {
+      section.classList.toggle("is-current", Number(section.dataset.step) === step);
+    }
+    for (const dot of jobForm.querySelectorAll("[data-step-dot]")) {
+      const n = Number(dot.dataset.stepDot);
+      dot.classList.toggle("is-current", n === step);
+      dot.classList.toggle("is-done", n < step);
+    }
+    jobForm.dataset.step = String(step);
+    const create = $("createJobButton");
+    if (create) create.hidden = step !== 3 && !jobForm.classList.contains("wizard-all");
+    jobForm.closest("dialog")?.scrollTo?.({ top: 0 });
+  }
+
+  /** First + last name boxes ⇄ the one customerName field everything reads. */
+  function syncNameParts() {
+    const full = String(jobForm.querySelector('[name="customerName"]')?.value || "");
+    const parts = FLOW ? FLOW.splitName(full) : { first: full, last: "" };
+    if ($("customerFirst")) $("customerFirst").value = parts.first;
+    if ($("customerLast")) $("customerLast").value = parts.last;
+  }
+
+  function syncNameFull() {
+    const full = [$("customerFirst")?.value, $("customerLast")?.value].map((part) => String(part || "").trim()).filter(Boolean).join(" ");
+    const field = jobForm.querySelector('[name="customerName"]');
+    if (field) field.value = full;
+  }
+
+  /** A picked car hides the list and the fields; Change brings both back. */
+  function showPickedCar(car) {
+    $("carPicker")?.classList.add("hidden");
+    $("newCustomerFields")?.classList.add("hidden");
+    $("pickedCar")?.classList.remove("hidden");
+    $("pickedCarTitle").textContent = [car.vehicleYear, car.vehicleMake, car.vehicleModel].filter(Boolean).join(" ") || "Vehicle";
+    $("pickedCarOwner").textContent = [car.customerName, car.customerPhone, car.vehiclePlate].filter(Boolean).join(" · ");
+  }
+
+  function showCarFields() {
+    $("pickedCar")?.classList.add("hidden");
+    $("newCustomerFields")?.classList.remove("hidden");
+    const heading = $("customerHeading");
+    if (heading) heading.textContent = String(jobForm.querySelector('[name="customerName"]')?.value || "").trim() ? "Customer" : "New customer";
+  }
+
+  function applyJobType(type) {
+    const inspection = type === "inspection";
+    for (const button of jobForm.querySelectorAll("[data-job-type]")) {
+      button.classList.toggle("is-on", button.dataset.jobType === type);
+      button.setAttribute("aria-pressed", String(button.dataset.jobType === type));
+    }
+    $("inspectionKindSection")?.classList.toggle("hidden", !inspection);
+    const kind = String(jobForm.querySelector('[name="inspectionKind"]')?.value || "");
+    for (const button of jobForm.querySelectorAll("[data-inspection-kind]")) {
+      button.classList.toggle("is-on", button.dataset.inspectionKind === kind);
+      button.setAttribute("aria-pressed", String(button.dataset.inspectionKind === kind));
+    }
+    if ($("workHeading")) $("workHeading").textContent = inspection ? "Anything they want you to look at?" : "What work are you doing?";
+    if ($("workLabel")) $("workLabel").textContent = inspection ? "Notes (optional)" : "Work description";
+  }
+
+  function renderWizardRates() {
+    const box = $("wizardRates");
+    const settings = shopSettings();
+    if (!box) return;
+    const rateInput = jobForm.querySelector('[name="laborRate"]');
+    const rates = (settings?.rates || []).filter((rate) => rate.cents > 0);
+    if (rateInput && !String(rateInput.value || "").trim()) {
+      const preset = FLOW ? FLOW.defaultRate(settings) : null;
+      if (preset?.cents) rateInput.value = (preset.cents / 100).toFixed(2);
+    }
+    const current = parseCents(rateInput?.value);
+    box.closest(".field")?.classList.toggle("hidden", rates.length < 2);
+    box.innerHTML = rates.map((rate) => `<button type="button" class="rate-chip${rate.cents === current ? " is-on" : ""}" data-wizard-rate="${rate.cents}" aria-pressed="${rate.cents === current}">${escapeHtml(rate.name)} · ${money(rate.cents)}/hr</button>`).join("");
+  }
+
+  jobForm.addEventListener("click", (event) => {
+    const go = event.target.closest("[data-wizard-go]");
+    const type = event.target.closest("[data-job-type]");
+    const kind = event.target.closest("[data-inspection-kind]");
+    const rate = event.target.closest("[data-wizard-rate]");
+    if (go) {
+      const step = Number(go.dataset.wizardGo);
+      if (step === 2) {
+        const data = new FormData(jobForm);
+        const missing = REQUIRED_JOB_FIELDS.slice(0, 3).filter(([name]) => !String(data.get(name) || "").trim());
+        if (missing.length) {
+          showJobFormError(`Add the ${missing.map(([, label]) => label).join(" and ")} first.`);
+          focusJobField(missing[0][0]);
+          return;
+        }
+      }
+      $("jobFormError").classList.add("hidden");
+      showWizardStep(step);
+    } else if (type) {
+      setField(jobForm, "jobType", type.dataset.jobType);
+      applyJobType(type.dataset.jobType);
+      showWizardStep(3);
+      if (type.dataset.jobType === "repair") jobForm.querySelector('[name="agreedWork"]')?.focus?.();
+    } else if (kind) {
+      setField(jobForm, "inspectionKind", kind.dataset.inspectionKind);
+      applyJobType("inspection");
+    } else if (rate) {
+      setField(jobForm, "laborRate", (Number(rate.dataset.wizardRate) / 100).toFixed(2));
+      renderWizardRates();
+    } else if (event.target.closest("#changeCarButton")) {
+      for (const name of ["customerName", "customerPhone", "customerEmail", "vehicleYear", "vehicleMake", "vehicleModel", "vehiclePlate", "vehicleVin"]) {
+        setField(jobForm, name, "");
+      }
+      syncNameParts();
+      renderCarPicker();
+      showCarFields();
+    } else if (event.target.closest("#editPickedCar")) {
+      showCarFields();
+    }
+  });
+
+  jobForm.addEventListener("input", (event) => {
+    if (event.target.id === "customerFirst" || event.target.id === "customerLast") syncNameFull();
+    else if (event.target.name === "customerName") syncNameParts();
+    else if (event.target.name === "jobType") applyJobType(event.target.value);
+  });
 
   async function openNewJob() {
     if (await ensureCloudSync()) openJobDialog();
@@ -4143,6 +5360,10 @@
 
   jobForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    // An inspection names itself when he typed no notes.
+    if (jobForm.querySelector('[name="jobType"]')?.value === "inspection" && !String(jobForm.querySelector('[name="agreedWork"]')?.value || "").trim()) {
+      setField(jobForm, "agreedWork", jobForm.querySelector('[name="inspectionKind"]')?.value === "prepurchase" ? "Pre-purchase inspection" : "Walk-around inspection");
+    }
     const data = new FormData(jobForm);
 
     const missing = REQUIRED_JOB_FIELDS.filter(([name]) => !String(data.get(name) || "").trim());
@@ -4189,6 +5410,11 @@
       vehicleMake: String(data.get("vehicleMake") || "").trim(),
       vehicleModel: String(data.get("vehicleModel") || "").trim(),
       vehiclePlate: String(data.get("vehiclePlate") || "").trim().toUpperCase(),
+      vehicleVin: String(data.get("vehicleVin") || "").replace(/\s+/g, "").toUpperCase().slice(0, 17),
+      vehicleOdometer: String(data.get("vehicleOdometer") || "").trim().slice(0, 12),
+      jobType: ["repair", "inspection"].includes(String(data.get("jobType"))) ? String(data.get("jobType")) : "",
+      inspectionKind: ["walkaround", "prepurchase"].includes(String(data.get("inspectionKind"))) ? String(data.get("inspectionKind")) : "",
+      rateName: FLOW ? FLOW.rateForCents(shopSettings(), laborRateCents)?.name || "" : "",
       laborRateCents,
       agreedWork: String(data.get("agreedWork") || "").trim(),
       materials,
@@ -4218,7 +5444,8 @@
     notify(`${job.customerName} saved · ${job.id}`);
     openJob(job.id);
     void confirmJobSaved(job);
-    void autoAiEstimate(job);
+    // An inspection is priced from what he finds (Recommend at its end).
+    if (job.jobType !== "inspection") void autoAiEstimate(job);
   });
 
   /**
@@ -4907,7 +6134,7 @@
 
   function createInvoice(job) {
     if (job.status !== "completed" && job.status !== "invoiced") {
-      notify("Hit Finish Project first so labor is closed, then the invoice files automatically.", true);
+      notify("Tap Finish invoice first so labor is closed, then the invoice files automatically.", true);
       return;
     }
     const invoice = upsertInvoice(job);
@@ -4929,86 +6156,169 @@
         </section>`);
     }
 
-    const agreedMaterialsMarkup = (job.materials || []).length
-      ? `<div class="box"><span class="eyebrow">Agreed materials</span><ul>${job.materials.map((item) => `<li>${escapeHtml(item.description || "")}</li>`).join("")}</ul></div>`
-      : "";
+    return shopDocumentHtml(job, "invoice", receiptPages);
+  }
 
-    const receiptRowsMarkup = (job.receipts || [])
-      .filter((receipt) => receiptEffectiveCents(receipt) !== 0)
-      .map((receipt) => `
-      <tr>
-        <td>Receipt — ${escapeHtml(receipt.vendor || receipt.filename)}${(receipt.receiptParts || receipt.orderId) ? ` (${escapeHtml(receipt.receiptParts || receipt.orderId)})` : ""}</td>
-        <td>1</td>
-        <td>${money(receiptEffectiveCents(receipt))}</td>
-        <td>${money(receiptEffectiveCents(receipt))}</td>
-      </tr>`).join("");
+  const hoursText = (value) => `${Math.round(Number(value || 0) * 100) / 100} hrs.`;
 
+  /**
+   * The estimate or invoice the customer holds, laid out the way mechanics
+   * already hand them out (Jay's own estimates, 2026-12-23): shop block, logo
+   * and a scan-to-view code across the top; client and vehicle with the VIN;
+   * a parts table and a labor table; the shop's own fine print; then Items,
+   * Labor, Total, Paid and Balance due. Cost and markup never print.
+   */
+  function shopDocumentHtml(job, kind, receiptPages = []) {
     const shop = window.renderInvoiceShop ? window.renderInvoiceShop() : {
-      name: BRAND.name,
-      laborLine: BRAND.laborLine,
-      phoneHtml: "",
-      taglineHtml: "",
-      accent: BRAND.invoiceAccent,
-      gold: BRAND.invoiceGold,
-      ink: BRAND.invoiceInk
+      name: BRAND.name, laborLine: BRAND.laborLine, phoneHtml: "", taglineHtml: "",
+      accent: BRAND.invoiceAccent, gold: BRAND.invoiceGold, ink: BRAND.invoiceInk
     };
+    const isInvoice = kind === "invoice";
+    const invoice = job.invoice || {};
+    const estimate = job.estimate || { lines: [] };
+    const settings = shopSettings();
+    const header = String((isInvoice ? invoice.docHeader : estimate.docHeader) ?? settings?.docHeader ?? "").trim();
+    const liveFinePrint = isInvoice && String(settings?.invoiceFinePrint || "").trim() ? settings.invoiceFinePrint : settings?.finePrint;
+    const finePrint = String((isInvoice ? invoice.finePrint : estimate.finePrint) ?? liveFinePrint ?? "").trim();
+    let logo = "";
+    try {
+      logo = window.SHOP_BRAND?.logo ? new URL(window.SHOP_BRAND.logo, window.location.href).href : "";
+    } catch {
+      logo = "";
+    }
+    const number = isInvoice ? invoice.invoiceNumber : withPrefix(job.id, "EST");
+    const date = isInvoice ? invoice.createdAt : (estimate.sentAt || estimate.updatedAt || job.createdAt);
+    const qrLink = isInvoice ? customerPortalLink(job) : (estimate.status === "sent" ? estimateLink(job) : "");
+    const lines = Array.isArray(estimate.lines) ? estimate.lines : [];
+    const qty = (line) => (line.kind === "fee" ? "" : `${line.quantity ?? 1} pc.`);
+
+    let laborRows;
+    if (!isInvoice) {
+      laborRows = lines.filter((line) => line.kind === "labor")
+        .map((line) => ({ qty: hoursText(line.quantity), title: line.description, rate: line.unitCents, amount: estimateLineCents(line) }));
+    } else if (invoice.flatLabor) {
+      const quoted = lines.filter((line) => line.kind === "labor" && (estimate.status !== "responded" || line.decision === "approved"));
+      const sum = quoted.reduce((total, line) => total + estimateLineCents(line), 0);
+      laborRows = quoted.length && sum === Number(invoice.laborCents || 0)
+        ? quoted.map((line) => ({ qty: hoursText(line.quantity), title: line.description, rate: line.unitCents, amount: estimateLineCents(line) }))
+        : [{ qty: "", title: "Labor (approved estimate)", rate: null, amount: invoice.laborCents }];
+    } else if (Number(invoice.laborCents || 0) || Number(invoice.workSeconds || 0)) {
+      // Hours x rate only when that is what was charged; a hand-set or
+      // adjusted labor amount prints the amount without a rate that would
+      // not multiply out.
+      const timed = Number(invoice.laborCents || 0) === Number(invoice.timedLaborCents ?? invoice.laborCents);
+      laborRows = [{ qty: hoursText(Number(invoice.workSeconds || 0) / 3600), title: shop.laborLine, detail: job.agreedWork,
+        rate: timed ? job.laborRateCents : null, amount: invoice.laborCents }];
+    } else {
+      laborRows = [];
+    }
+    const partRows = isInvoice
+      ? [...(invoice.quotedLines || []).map((line) => ({ qty: qty(line), title: line.description, price: line.unitCents, amount: line.amountCents ?? estimateLineCents(line) })),
+        ...(job.receipts || []).filter((receipt) => receiptEffectiveCents(receipt) !== 0).map((receipt) => ({
+          qty: "1 pc.", title: [receipt.receiptParts || receipt.orderId, receipt.vendor].filter(Boolean).join(" — ") || receipt.filename || "Parts",
+          price: receiptEffectiveCents(receipt), amount: receiptEffectiveCents(receipt) }))]
+      : lines.filter((line) => line.kind !== "labor").map((line) => ({ qty: qty(line), title: line.description, price: line.unitCents, amount: estimateLineCents(line) }));
+
+    let totals;
+    if (isInvoice) {
+      const balance = EXTRAS ? EXTRAS.invoiceBalance(job) : null;
+      const paid = Number(invoice.depositCents || 0) + Math.max(0, (balance?.paidCents || 0) - (balance?.refundedCents || 0));
+      totals = [
+        ["Items", Number(invoice.quotedCents || 0) + Number(invoice.materialsCents || 0)],
+        ["Labor", invoice.laborCents],
+        invoice.shopSuppliesCents ? ["Shop supplies", invoice.shopSuppliesCents] : null,
+        invoice.discountCents ? ["Discount", -invoice.discountCents] : null,
+        ["Subtotal", Number(invoice.totalCents || 0) - Number(invoice.taxCents || 0)],
+        invoice.taxCents ? ["Sales tax", invoice.taxCents] : null,
+        ["Total", invoice.totalCents, "total"],
+        ["Paid", paid],
+        ["Balance Due", balance ? balance.balanceCents : (invoice.balanceDueCents ?? invoice.totalCents), "due"]
+      ];
+    } else {
+      const all = estimateTotals(estimate).all;
+      totals = [
+        ["Items", all.other],
+        ["Labor", all.labor],
+        all.supplies ? ["Shop supplies", all.supplies] : null,
+        ["Subtotal", all.labor + all.other + all.supplies],
+        all.tax ? ["Sales tax", all.tax] : null,
+        ["Total", all.total, "total"],
+        estimate.depositCents ? ["Deposit to start", estimate.depositCents] : null
+      ];
+    }
+    const reminders = EXTRAS ? EXTRAS.remindersDue([job], Date.now(), 36500) : [];
+    const signed = estimate.status === "responded" && estimate.signatureName;
+    const cell = (value) => (value == null ? "" : money(value));
+    const headerHtml = header
+      ? header.split("\n").map((line, index) => (index ? escapeHtml(line) : `<strong>${escapeHtml(line)}</strong>`)).join("<br>")
+      : `<strong>${escapeHtml(shop.name)}</strong>${shop.phoneHtml}${shop.taglineHtml}`;
 
     return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(job.invoice.invoiceNumber)} — ${escapeHtml(shop.name)}</title>
+  <title>${escapeHtml(number)} — ${escapeHtml(shop.name)}</title>
   <style>
-    *{box-sizing:border-box}body{margin:0;padding:40px;color:${shop.ink};font:14px/1.5 Arial,sans-serif}
-    main,.receipt-page{max-width:820px;margin:0 auto}header{display:flex;justify-content:space-between;gap:24px;border-bottom:4px solid ${shop.accent};padding-bottom:24px}
-    h1{margin:0;font-size:30px;letter-spacing:-.04em}h2{margin:8px 0 20px}.gold{color:${shop.gold}}.eyebrow{text-transform:uppercase;letter-spacing:.16em;font-weight:700;color:${shop.gold}}
-    .meta{text-align:right}.grid{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:30px 0}.box{border:1px solid #ddd;border-radius:10px;padding:16px}
-    table{width:100%;border-collapse:collapse;margin:24px 0}th,td{border-bottom:1px solid #ddd;padding:12px 8px;text-align:left}th:last-child,td:last-child{text-align:right}
-    .totals{margin-left:auto;width:320px}.totals div{display:flex;justify-content:space-between;padding:8px 0}.total{border-top:2px solid ${shop.ink};font-size:20px;font-weight:800}
-    .notes{margin-top:36px;white-space:pre-wrap}.qr{margin-top:10px;display:inline-flex;flex-direction:column;align-items:center;gap:2px}.qr small{font-size:10px;color:#666}.receipt-page{break-before:page;padding-top:24px}.receipt-page img{max-width:100%;max-height:930px;object-fit:contain;border:1px solid #ddd}
-    a{color:${shop.ink}}ul{margin:8px 0 0;padding-left:18px}@media(max-width:600px){body{padding:22px}.grid{grid-template-columns:1fr}.totals{width:100%}header{display:block}.meta{text-align:left;margin-top:16px}}@media print{body{padding:0}}
+    *{box-sizing:border-box}body{margin:0;padding:32px;color:${shop.ink};font:14px/1.45 Arial,Helvetica,sans-serif;background:#fff}
+    main,.receipt-page{max-width:860px;margin:0 auto}
+    .top{display:grid;grid-template-columns:1fr auto 1fr;gap:18px;align-items:start}
+    .shop{font-size:13px;line-height:1.5}.logo{max-width:130px;max-height:110px;object-fit:contain}
+    .scan{justify-self:end;text-align:center}.qr{display:inline-flex;flex-direction:column;align-items:center;gap:2px}.qr small{font-size:11px;color:#444}
+    h1{margin:22px 0 18px;text-align:center;color:${shop.accent};font-size:22px}
+    .parties{display:flex;justify-content:space-between;gap:24px;margin-bottom:18px}.parties .right{text-align:right}
+    .vin{letter-spacing:.02em}
+    table{width:100%;border-collapse:collapse;margin:0 0 18px}
+    th{background:${shop.accent};color:#fff;padding:8px;font-weight:700;text-align:left}
+    td{padding:8px;vertical-align:top;border-bottom:1px solid #eee}
+    th.num,td.num{text-align:right;white-space:nowrap}td.qty{white-space:nowrap}
+    td small{display:block;color:#555;white-space:pre-wrap}
+    .fine{margin:18px 0;font-size:13px;white-space:pre-wrap}
+    .next{margin:16px 0;padding:12px 14px;border:1px solid ${shop.accent};border-radius:8px}
+    .next strong{color:${shop.accent}}
+    .totals{margin:12px 0 0 auto;width:300px}.totals div{display:flex;justify-content:space-between;gap:16px;padding:4px 8px}
+    .totals .total{font-weight:800;border-top:2px solid ${shop.ink};margin-top:4px;padding-top:8px}
+    .totals .due{background:${shop.accent};color:#fff;font-weight:800}
+    .notes{margin-top:18px;white-space:pre-wrap}.signed{margin-top:22px;font-style:italic}
+    .receipt-page{break-before:page;padding-top:24px}.receipt-page img{max-width:100%;max-height:930px;object-fit:contain;border:1px solid #ddd}
+    .eyebrow{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:${shop.gold}}
+    @media(max-width:640px){body{padding:16px}.top{grid-template-columns:1fr 1fr}.logo-cell{grid-column:1/-1;order:-1;text-align:center}
+      .parties{flex-direction:column}.parties .right{text-align:left}.totals{width:100%}th,td{padding:6px 5px;font-size:13px}}
+    @media print{body{padding:0}}
   </style>
 </head>
 <body>
   <main>
-    <header>
-      <div><p class="eyebrow">${escapeHtml(shop.name)}</p><h1>Service <span class="gold">Invoice</span></h1>${shop.phoneHtml}${shop.taglineHtml}</div>
-      <div class="meta"><strong>${escapeHtml(job.invoice.invoiceNumber)}</strong><br>${calendarDate(job.invoice.createdAt)}<br>Job ${escapeHtml(job.id)}${EXTRAS && EXTRAS.dueDate(job) ? `<br>Due ${calendarDate(EXTRAS.dueDate(job).toISOString())}` : ""}<br>${extra("invoiceQrHtml", customerPortalLink(job))}</div>
-    </header>
-    <div class="grid">
-      <div class="box"><span class="eyebrow">Bill to</span><br><strong>${escapeHtml(job.customerName)}</strong><br>${escapeHtml(job.customerPhone || "Phone not provided")}<br>${escapeHtml(job.customerEmail || "Email not provided")}</div>
-      <div class="box"><span class="eyebrow">Vehicle</span><br><strong>${escapeHtml(vehicleName(job))}</strong><br>${escapeHtml(job.vehiclePlate || "No plate recorded")}${job.vehicleOdometer ? `<br>Odometer ${escapeHtml(job.vehicleOdometer)}` : ""}${job.vehicleUnit ? `<br>Unit ${escapeHtml(job.vehicleUnit)}` : ""}</div>
+    <div class="top">
+      <div class="shop">${headerHtml}</div>
+      <div class="logo-cell">${logo ? `<img class="logo" src="${escapeHtml(logo)}" alt="${escapeHtml(shop.name)}">` : ""}</div>
+      <div class="scan">${qrLink ? extra("invoiceQrHtml", qrLink) : ""}</div>
     </div>
-    <div class="box"><span class="eyebrow">Agreed work</span><p>${escapeHtml(job.agreedWork)}</p>
-      ${job.estimate?.status === "responded" && job.estimate.convertedAt ? `<p><strong>Estimate ${escapeHtml(withPrefix(job.id, "EST"))} approved and signed by ${escapeHtml(job.estimate.signatureName || "the customer")} on ${calendarDate(job.estimate.respondedAt)}.</strong></p>` : ""}</div>
-    ${agreedMaterialsMarkup}
-    <table>
-      <thead><tr><th>Service / part</th><th>Qty / hours</th><th>Rate</th><th>Amount</th></tr></thead>
-      <tbody>
-        ${job.invoice.flatLabor
-          ? `<tr><td>Labor (approved estimate)</td><td>Flat rate</td><td></td><td>${money(job.invoice.laborCents)}</td></tr>`
-          : `<tr><td>${escapeHtml(shop.laborLine)}</td><td>${(job.invoice.workSeconds / 3600).toFixed(2)} hrs</td><td>${money(job.laborRateCents)}/hr</td><td>${money(job.invoice.laborCents)}</td></tr>`}
-        ${(job.invoice.quotedLines || []).map((line) => `<tr><td>${escapeHtml(line.description)}</td><td>${escapeHtml(String(line.quantity))}</td><td>${money(line.unitCents)}</td><td>${money(line.amountCents)}</td></tr>`).join("")}
-        ${receiptRowsMarkup}
-      </tbody>
-    </table>
+    <h1>${isInvoice ? "Invoice" : "Estimate"} ${escapeHtml(number || "")}</h1>
+    <div class="parties">
+      <div><strong>Client</strong><br>${escapeHtml(job.customerName || "")}${job.customerPhone ? `<br>${escapeHtml(job.customerPhone)}` : ""}${job.customerEmail ? `<br>${escapeHtml(job.customerEmail)}` : ""}</div>
+      <div class="right">${escapeHtml(calendarDate(date))}${isInvoice && EXTRAS && EXTRAS.dueDate(job) ? `<br>Due ${escapeHtml(calendarDate(EXTRAS.dueDate(job).toISOString()))}` : ""}<br><br>
+        <strong>Vehicle${job.vehicleUnit ? ` (${escapeHtml(job.vehicleUnit)})` : ""}</strong><br>${escapeHtml(vehicleName(job) || "")}
+        ${job.vehiclePlate ? `<br>Plate ${escapeHtml(job.vehiclePlate)}` : ""}${job.vehicleVin ? `<br><span class="vin">${escapeHtml(job.vehicleVin)}</span>` : ""}${job.vehicleOdometer ? `<br>${escapeHtml(job.vehicleOdometer)} mi` : ""}</div>
+    </div>
+    ${partRows.length ? `<table>
+      <thead><tr><th>Qty</th><th>Description</th><th class="num">Price</th><th class="num">Amount</th></tr></thead>
+      <tbody>${partRows.map((row) => `<tr><td class="qty">${escapeHtml(row.qty)}</td><td>${escapeHtml(row.title || "")}</td><td class="num">${cell(row.price)}</td><td class="num">${cell(row.amount)}</td></tr>`).join("")}</tbody>
+    </table>` : ""}
+    ${laborRows.length ? `<table>
+      <thead><tr><th>Hrs.</th><th>Labor</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
+      <tbody>${laborRows.map((row) => `<tr><td class="qty">${escapeHtml(row.qty)}</td><td><strong>${escapeHtml(row.title || "")}</strong>${row.detail ? `<small>${escapeHtml(row.detail)}</small>` : ""}</td><td class="num">${cell(row.rate)}</td><td class="num">${cell(row.amount)}</td></tr>`).join("")}</tbody>
+    </table>` : ""}
+    ${!isInvoice && estimate.notes ? `<p class="notes">${escapeHtml(estimate.notes)}</p>` : ""}
+    ${finePrint ? `<div class="fine">${escapeHtml(finePrint)}</div>` : ""}
     <div class="totals">
-      <div><span>Labor</span><strong>${money(job.invoice.laborCents)}</strong></div>
-      ${job.invoice.quotedCents ? `<div><span>Parts &amp; fees (approved estimate)</span><strong>${money(job.invoice.quotedCents)}</strong></div>` : ""}
-      <div><span>Parts (from receipts)</span><strong>${money(job.invoice.materialsCents)}</strong></div>
-      ${job.invoice.shopSuppliesCents ? `<div><span>Shop supplies</span><strong>${money(job.invoice.shopSuppliesCents)}</strong></div>` : ""}
-      ${job.invoice.discountCents ? `<div><span>Discount</span><strong>−${money(job.invoice.discountCents)}</strong></div>` : ""}
-      ${job.invoice.taxCents ? `<div><span>Sales tax</span><strong>${money(job.invoice.taxCents)}</strong></div>` : ""}
-      <div class="total"><span>Total</span><span>${money(job.invoice.totalCents)}</span></div>
-      ${job.invoice.depositCents ? `<div><span>Deposit received</span><strong>−${money(job.invoice.depositCents)}</strong></div>
-      <div class="total"><span>Balance due</span><span>${money(job.invoice.balanceDueCents)}</span></div>` : ""}
-      ${extra("invoicePaymentsHtml", job)}
+      ${totals.filter(Boolean).map(([label, value, style]) => `<div class="${style || ""}"><span>${escapeHtml(label)}</span><span>${value < 0 ? `−${money(-value)}` : money(value)}</span></div>`).join("")}
+      ${isInvoice ? extra("invoicePaymentsHtml", job) : ""}
     </div>
-    ${extra("invoiceInspectionHtml", job)}
-    <div class="notes box"><span class="eyebrow">Mechanic's suggestions</span><p>${escapeHtml(job.suggestions || "No additional suggestions.")}</p></div>
-    <div class="notes box"><span class="eyebrow">Difficulty</span><p>${escapeHtml(job.difficultyLevel || "Standard")}</p></div>
-    <p>${job.receipts.length} receipt${job.receipts.length === 1 ? "" : "s"} filed with this invoice.</p>
+    ${reminders.length ? `<div class="next"><strong>Next service</strong>${reminders.map((r) => `<br>${escapeHtml(r.label)}${r.dueDate ? ` · ${escapeHtml(calendarDate(`${r.dueDate}T12:00:00`))}` : ""}${r.dueMiles ? ` · ${Number(r.dueMiles).toLocaleString("en-US")} mi` : ""}`).join("")}</div>` : ""}
+    ${isInvoice && job.suggestions ? `<div class="notes"><span class="eyebrow">Recommended next</span><br>${escapeHtml(job.suggestions)}</div>` : ""}
+    ${isInvoice ? extra("invoiceInspectionHtml", job) : ""}
+    ${signed ? `<p class="signed">Approved and signed by ${escapeHtml(estimate.signatureName)} on ${escapeHtml(calendarDate(estimate.respondedAt))}.</p>` : ""}
   </main>
   ${receiptPages.join("")}
 </body>
@@ -5057,7 +6367,83 @@
   }
 
   /** Asks once, right after Share, whether to send the card link too. */
-  function offerStripeLink(job) {
+  /**
+   * Finish invoice without voice: the same on-phone check Anya uses, shown as a
+   * plain list. Anything required blocks filing and is named exactly; the
+   * nice-to-haves are listed but never block. (Birdie's, 2026-12-02.)
+   */
+  function openFinishCheck(job) {
+    const dialog = $("finishCheckDialog");
+    const review = buildInvoiceReview(job);
+    const blocked = jobReadyForInvoice(job);
+    const required = review.blocking.slice();
+    if (blocked && !required.length) required.push(blocked.replace(/ before Finish (?:Project|invoice)\.?$/, ""));
+    if (!dialog) {
+      if (required.length) return notify(`Still needed: ${required.join(", ")}.`, true);
+      return timerAction(job, "finish");
+    }
+    const list = (items) => items.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+    const noTime = job.status === "draft" ? "<p>No time is clocked on this job, so labor will be $0.</p>" : "";
+    $("finishCheckBody").innerHTML = required.length
+      ? `<p><strong>Still needed before it can be filed:</strong></p><ul>${list(required)}</ul>
+         ${review.recommended.length ? `<p>Good to add (optional):</p><ul>${list(review.recommended)}</ul>` : ""}
+         <p>Fill these in on the work order, then tap Finish invoice again.</p>`
+      : `<p><strong>Everything required is filled in.</strong> Total ${money(invoiceDraft(job)?.totalCents ?? 0)}.</p>${noTime}
+         ${review.recommended.length ? `<p>Good to add (optional):</p><ul>${list(review.recommended)}</ul>` : ""}
+         <p>File it now? The timer closes and the invoice can be sent.</p>`;
+    const go = $("finishCheckFile");
+    const fresh = go.cloneNode(true);
+    go.replaceWith(fresh);
+    fresh.classList.toggle("hidden", required.length > 0);
+    fresh.addEventListener("click", () => {
+      dialog.close();
+      timerAction(job, "finish", { skipConfirm: true });
+    });
+    dialog.showModal();
+  }
+
+  let cardPaymentsOn = null;
+  async function cardPaymentsConnected() {
+    if (cardPaymentsOn !== null) return cardPaymentsOn;
+    try {
+      const response = await fetch(`${window.GMMAuth.SYNC_API}/api/health`, { cache: "no-store" });
+      cardPaymentsOn = (await response.json())?.cardPayments === true;
+    } catch { cardPaymentsOn = false; }
+    return cardPaymentsOn;
+  }
+
+  /**
+   * No Stripe on the Worker yet: ask whether to connect Stripe or add his own
+   * payment link (Square, PayPal, Venmo...). A saved link is shared with the
+   * invoice total; nothing is charged by this app.
+   */
+  function offerPaymentAccount(job) {
+    const dialog = $("paymentAccountDialog");
+    if (!dialog || !job.invoice) return;
+    const input = $("paymentAccountUrl");
+    input.value = localStorage.getItem(PAYMENT_URL_KEY) || localStorage.getItem(PAYMENT_URL_LEGACY_KEY) || "";
+    const send = $("paymentAccountSend");
+    const fresh = send.cloneNode(true);
+    send.replaceWith(fresh);
+    fresh.addEventListener("click", async () => {
+      const url = input.value.trim();
+      if (!/^https:\/\/\S+$/i.test(url)) return notify("Paste a payment link that starts with https://", true);
+      localStorage.setItem(PAYMENT_URL_KEY, url);
+      dialog.close();
+      const due = EXTRAS ? EXTRAS.invoiceBalance(job).balanceCents : (job.invoice.balanceDueCents ?? job.invoice.totalCents);
+      const firstName = String(job.customerName || "").trim().split(/\s+/)[0] || "there";
+      const text = `Hi ${firstName}, you can pay ${BRAND.name} invoice ${job.invoice.invoiceNumber} (${money(due)}) here:\n\n${url}`;
+      try {
+        if (navigator.share) { await navigator.share({ title: `Pay ${job.invoice.invoiceNumber}`, text }); return notify("Payment link sent."); }
+      } catch (error) { if (error?.name === "AbortError") return; }
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      notify("Payment message copied — paste it into a text.");
+    });
+    dialog.showModal();
+  }
+
+  async function offerStripeLink(job) {
+    if (!(await cardPaymentsConnected())) return offerPaymentAccount(job);
     const dialog = $("stripeDialog");
     if (!dialog || !job.invoice) return;
     $("stripeDialogTotal").textContent = money(EXTRAS
@@ -5311,7 +6697,8 @@
         vehicleYear: job.vehicleYear || "",
         vehicleMake: job.vehicleMake || "",
         vehicleModel: job.vehicleModel || "",
-        vehiclePlate: job.vehiclePlate || ""
+        vehiclePlate: job.vehiclePlate || "",
+        vehicleVin: job.vehicleVin || ""
       };
       if (!car.customerName && !car.vehicleMake) continue;
       const key = [car.customerName, car.vehicleYear, car.vehicleMake, car.vehicleModel]
@@ -5345,7 +6732,9 @@
       Object.entries(car).forEach(([name, value]) => {
         if (value) setField(jobForm, name, value);
       });
-      notify(`${car.customerName || "Vehicle"} filled in. Add the work and the rate.`);
+      showPickedCar(car);
+      jobForm.querySelector('[name="vehicleOdometer"]')?.focus?.();
+      notify(`${car.customerName || "Vehicle"} picked. Add today's mileage, then Next.`);
     };
   }
 
@@ -5699,11 +7088,16 @@
 
   // The job list stays the default. Grouping by customer is a second way to
   // read the same ledger, never a step between his thumb and a clock-in.
-  for (const [id, mode] of [["boardModeJobs", "jobs"], ["boardModeCustomers", "customer"]]) {
+  for (const [id, mode] of [["boardModeJobs", "jobs"], ["boardModeCustomers", "customer"], ["boardModeAppointments", "appointments"]]) {
     const button = $(id);
     if (!button) continue;
     button.addEventListener("click", () => {
-      if (state.boardMode === mode) return;
+      if (mode === "customer") {
+        // Tapping 1 again from inside a profile goes back to the list.
+        openClientId = "";
+        openVehicleKey = "";
+      }
+      if (state.boardMode === mode && mode !== "customer") return;
       state.boardMode = mode;
       renderBoard();
     });
@@ -5718,6 +7112,11 @@
    */
   const agent = () => window.GMMAgent || null;
 
+  $("talkItInButton").addEventListener("click", () => {
+    jobForm.classList.add("wizard-all");
+    showCarFields();
+    showWizardStep(Number(jobForm.dataset.step) || 1);
+  });
   $("talkItInButton").addEventListener("click", async () => {
     // Unlock audio inside the tap itself — iOS ignores a later attempt.
     window.GMMVoice?.prime();
@@ -5799,6 +7198,19 @@
   document.querySelectorAll("[data-close-dialog]").forEach((button) => {
     button.addEventListener("click", () => button.closest("dialog")?.close());
   });
+
+  $("settingsSave")?.addEventListener("click", saveSettingsSheet);
+  $("settingsButton")?.addEventListener("click", openSettings);
+  const toTopButton = $("toTopButton");
+  if (toTopButton) {
+    toTopButton.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+    const showToTop = () => { toTopButton.hidden = window.scrollY < 600; };
+    window.addEventListener("scroll", showToTop, { passive: true });
+    showToTop();
+  }
+  const markTopbar = () => document.documentElement.style.setProperty("--topbar-h", `${topbarHeight()}px`);
+  window.addEventListener("resize", markTopbar);
+  markTopbar();
   const stripeDialog = $("stripeDialog");
   if (stripeDialog) stripeDialog.addEventListener("click", (event) => {
     if (event.target === stripeDialog) stripeDialog.close();
@@ -5812,11 +7224,14 @@
 
   window.addEventListener("hashchange", () => {
     const match = /^#job\/(.+)$/.exec(window.location.hash);
-    if (match) openJob(decodeURIComponent(match[1]));
-    else if (selectedJobId) showBoard();
+    if (match) {
+      const id = decodeURIComponent(match[1]);
+      if (selectedJobId !== id) openJob(id);
+    } else if (selectedJobId) showBoard();
   });
 
   window.addEventListener("online", () => {
+    flushOpenJobAutosave?.();
     void syncFromCloud()
       .then(() => {
         if (selectedJobId) renderJob();

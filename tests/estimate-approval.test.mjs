@@ -244,3 +244,37 @@ test("a job row that keeps changing gets a 503, never a blind overwrite", async 
   assert.equal(interferences, 4, "bounded retries");
   assert.equal(stored(job.id).agreedWork, "other writer 4", "nothing was overwritten blind");
 });
+
+test("the public estimate carries the VIN and the shop's own fine print, nothing owner-only", async () => {
+  const { call } = await setup();
+  const TOKEN = "VnFinePrintTokenAbCdEf";
+  const estimate = {
+    ...sentEstimate(TOKEN),
+    finePrint: "All estimates are valid for seven (7) calendar days.",
+    docHeader: "Private Shop Block\n1 Hidden Rd"
+  };
+  estimate.lines = estimate.lines.map((line) => ({ ...line, costCents: 4321, bookHours: 9.9 }));
+  const job = jobWith("GMM-20261223-VINS", estimate, { vehicleVin: "3d7ks28a58g111393<script>" });
+  assert.equal((await call(`/api/jobs/${job.id}`, { method: "PUT", body: job })).status, 200);
+  const r = await call(`/api/portal/estimates/${TOKEN}`, { auth: false });
+  assert.equal(r.status, 200);
+  const text = await r.text();
+  const view = JSON.parse(text).estimate;
+  assert.equal(view.vehicleVin, "3D7KS28A58G111393", "letters and digits only, 17 at most");
+  assert.equal(view.finePrint, "All estimates are valid for seven (7) calendar days.");
+  assert.ok(!text.includes("4321") && !text.includes("9.9") && !text.includes("Hidden Rd"),
+    "cost, book time and the shop block stay off the public estimate");
+});
+
+test("the estimate number follows the shop's own prefix, like the printed paper", async () => {
+  const { call } = await setup();
+  for (const [id, token, expected] of [
+    ["BFS-20261223-ABCD", "BfsPrefixTokenAbCdEfGh", "BFS-EST-20261223-ABCD"],
+    ["GMM-20261223-ABCD", "GmmPrefixTokenAbCdEfGh", "GMM-EST-20261223-ABCD"],
+    ["WEB-20261223-ABC123", "WebPrefixTokenAbCdEfGh", "WEB-20261223-ABC123"]
+  ]) {
+    assert.equal((await call(`/api/jobs/${id}`, { method: "PUT", body: jobWith(id, sentEstimate(token)) })).status, 200);
+    const view = (await (await call(`/api/portal/estimates/${token}`, { auth: false })).json()).estimate;
+    assert.equal(view.estimateNumber, expected);
+  }
+});

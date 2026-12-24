@@ -144,8 +144,8 @@ const MODEL_REPLY = {
   action: "estimate",
   jobs: [
     { title: "Front struts, both sides", hours: 2.5, note: "Assumed quick-strut assemblies.",
-      parts: [{ name: "Front strut assembly", quantity: 2 }],
-      consumables: [{ name: "Strut mount nuts (one-time)", quantity: 6 }] },
+      parts: [{ name: "Front strut assembly", quantity: 2, priceLow: 180, priceHigh: 129.5 }],
+      consumables: [{ name: "Strut mount nuts (one-time)", quantity: 6, priceLow: 1.5, priceHigh: 99999 }] },
     { title: "Timing cover gasket", hours: 99, note: "", parts: [], consumables: [] },
     { title: "  ", hours: 1, note: "", parts: [], consumables: [] }
   ]
@@ -198,7 +198,14 @@ test("worker: AI estimate route", async () => {
     assert.equal(body.output_config.format.type, "json_schema");
     assert.equal(body.tools, undefined, "no tools");
     assert.match(body.messages[0].content, /Vehicle: 2014 Chevrolet Cruze\nWork: Front struts and timing cover gasket/);
-    assert.match(body.system[0].text, /No prices of any kind/);
+    // Mechanics asked for rough part prices (2026-12-23). Labor money stays the app's math.
+    assert.match(body.system[0].text, /No labor prices or totals/);
+    assert.match(body.system[0].text, /rough estimates he will check before quoting/);
+    const job = body.output_config.format.schema.properties.jobs.items.properties;
+    for (const list of [job.parts, job.consumables]) {
+      assert.deepEqual(list.items.required, ["name", "quantity", "priceLow", "priceHigh"]);
+      assert.ok(!JSON.stringify(list.items).match(/minimum|maximum|multipleOf/), "no numeric constraints: structured outputs reject them");
+    }
 
     const out = await r.json();
     assert.equal(out.source, "ai");
@@ -206,10 +213,11 @@ test("worker: AI estimate route", async () => {
     assert.equal(out.jobs.length, 1, "a 99-hour job and a blank title never reach the phone");
     assert.deepEqual(out.jobs[0], {
       title: "Front struts, both sides", hours: 2.5, note: "Assumed quick-strut assemblies.",
-      parts: [{ name: "Front strut assembly", quantity: 2 }],
-      consumables: [{ name: "Strut mount nuts (one-time)", quantity: 6 }]
+      // A backwards range still quotes the higher number; a runaway price becomes 0 (price it yourself).
+      parts: [{ name: "Front strut assembly", quantity: 2, priceLowCents: 12950, priceHighCents: 18000 }],
+      consumables: [{ name: "Strut mount nuts (one-time)", quantity: 6, priceLowCents: 150, priceHighCents: 150 }]
     });
-    assert.ok(!JSON.stringify(out).match(/price|cents|\$/i), "no prices come back");
+    assert.ok(!JSON.stringify(out).match(/labor(Cents|Price)|total/i), "no labor money or totals come back");
 
     // Refusal, truncation, unknown, upstream failure: a sentence, one call, no retry.
     for (const [make, status, pattern] of [

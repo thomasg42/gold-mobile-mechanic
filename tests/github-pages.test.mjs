@@ -12,12 +12,21 @@ test("GitHub Pages phone shell exposes the complete field workflow", async () =>
   // well as the label: the id is what app.js binds to, and a test that only
   // knows the wording goes stale every time the wording improves.
   assert.match(html, /id="newJobButton"/);
-  assert.match(html, /Add invoice/);
-  assert.match(html, /Ask Anya to create invoice/);
-  assert.match(html, /Customer name/);
+  // "Add invoice" until 2026-12-23, when the guided New Job wizard replaced
+  // the one long sheet: customer & vehicle, then repair or inspection, then
+  // the work. The parts list is an optional fold, not a required section.
+  assert.match(html, /\+ New job/);
+  assert.match(html, /Ask Anya to start the job/);
+  assert.match(html, /First name/);
+  assert.match(html, /name="customerName"/);
   assert.match(html, /Vehicle/);
-  assert.match(html, /Agreed work/);
-  assert.match(html, /Approved materials/);
+  assert.match(html, /name="vehicleVin"/);
+  assert.match(html, /What are we doing\?/);
+  assert.match(html, /data-job-type="repair"/);
+  assert.match(html, /data-job-type="inspection"/);
+  assert.match(html, /What work are you doing\?/);
+  assert.match(html, /Parts to pick up \(optional\)/);
+  assert.match(html, /id="settingsButton"/);
   assert.match(html, /capture="environment"/);
   assert.match(html, /Backup data/);
   assert.match(html, /Permanent cloud ledger/);
@@ -44,7 +53,7 @@ test("GitHub phone app syncs durable jobs, receipts, and clock history", async (
   assert.match(script, /receiptReview/);
   assert.match(script, /invoice-at-capture|Invoice at capture|upsertInvoice/);
   assert.match(script, /partsTotal|receiptTotal/);
-  assert.match(script, /Finish Project.*invoice/i);
+  assert.match(script, /Finish invoice.*invoice/i);
   assert.match(script, /invoiceHtml/);
   assert.match(script, /navigator\.share/);
   assert.match(script, /mailto:/);

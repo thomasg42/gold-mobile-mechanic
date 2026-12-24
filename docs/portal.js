@@ -155,6 +155,7 @@
           <div>
             <p class="eyebrow">${escapeHtml(invoice.invoiceNumber || "Invoice")}</p>
             <h2>${escapeHtml(invoice.vehicle || "Vehicle")}</h2>
+            ${invoice.vehicleVin ? `<p class="portal-hours">VIN ${escapeHtml(invoice.vehicleVin)}</p>` : ""}
           </div>
           <span class="status-pill invoiced">${escapeHtml(calendarDate(invoice.createdAt))}</span>
         </div>
@@ -177,6 +178,11 @@
           <div class="portal-notes">
             <span class="detail-label">What we recommended next</span>
             <p>${escapeHtml(invoice.suggestions)}</p>
+          </div>` : ""}
+        ${invoice.finePrint ? `
+          <div class="portal-notes">
+            <span class="detail-label">Terms</span>
+            <p class="portal-fine">${escapeHtml(invoice.finePrint)}</p>
           </div>` : ""}
       </article>`;
   }
@@ -285,6 +291,16 @@
       estimate.depositCents ? `<p class="portal-hours">Deposit requested before work starts: ${escapeHtml(money(estimate.depositCents))}</p>` : ""
     ].join("");
     $("estimateNotes").textContent = estimate.notes || "";
+    const vin = $("estimateVin");
+    if (vin) {
+      vin.textContent = estimate.vehicleVin ? `VIN ${estimate.vehicleVin}` : "";
+      vin.classList.toggle("hidden", !estimate.vehicleVin);
+    }
+    const fine = $("estimateFinePrint");
+    if (fine) {
+      fine.textContent = estimate.finePrint || "";
+      fine.classList.toggle("hidden", !estimate.finePrint);
+    }
     $("estimateSign").classList.toggle("hidden", answered);
   }
 

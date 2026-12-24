@@ -13,6 +13,7 @@
   <link rel="apple-touch-icon" href="./icon-192.png">
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./visual-polish.css">
+  <link rel="stylesheet" href="./job-flow.css">
 </head>
 <body>
   <header class="topbar">
@@ -44,7 +45,7 @@
             <span aria-hidden="true">💬</span> Ask Anya
           </button>
           <button class="button button-gold" id="newJobButton" type="button">
-            Add invoice
+            + New job
           </button>
         </div>
       </div>
@@ -71,13 +72,15 @@
         </div>
       </div>
 
-      <div class="board-modes" role="group" aria-label="How to list the ledger">
-        <button class="board-mode is-active" id="boardModeJobs" type="button" aria-pressed="true">By job</button>
-        <button class="board-mode" id="boardModeCustomers" type="button" aria-pressed="false">Every customer, every job</button>
+      <div class="board-modes home-tabs" role="group" aria-label="Home">
+        <button class="board-mode home-tab" id="boardModeCustomers" type="button" aria-pressed="false"><b>1</b> <span>Clients &amp; vehicles</span></button>
+        <button class="board-mode home-tab is-active" id="boardModeJobs" type="button" aria-pressed="true"><b>2</b> <span>Job cards</span></button>
+        <button class="board-mode home-tab" id="boardModeAppointments" type="button" aria-pressed="false"><b>3</b> <span>Appointments</span></button>
       </div>
 
       <div class="job-grid" id="jobGrid"></div>
       <div class="customer-grid hidden" id="customerGrid"></div>
+      <div class="appointments-grid hidden" id="appointmentsGrid"></div>
     </section>
 
     <section class="hidden" id="jobView" aria-live="polite"></section>
@@ -88,7 +91,7 @@
       <div class="sheet-header">
         <div>
           <p class="eyebrow">Open a work order</p>
-          <h2>Add invoice</h2>
+          <h2>New job</h2>
         </div>
         <div class="sheet-header-actions">
           <span class="save-pill" id="jobDraftState" data-state="idle">Auto-saving</span>
@@ -99,91 +102,154 @@
 
       <div class="talk-row hidden" id="talkRow">
         <button class="button button-talk" id="talkItInButton" type="button">
-          <span aria-hidden="true">🎙</span> Ask Anya to create invoice
+          <span aria-hidden="true">🎙</span> Ask Anya to start the job
         </button>
         <p>Say the customer, the car and the work — all in one go if you want. She fills the sheet in as you talk, and starts the clock if you tell her to.</p>
       </div>
 
-      <div class="form-section car-picker hidden" id="carPicker">
-        <div class="section-heading">
+      <ol class="wizard-progress" aria-label="New job steps">
+        <li data-step-dot="1" class="is-current">Customer</li>
+        <li data-step-dot="2">Job</li>
+        <li data-step-dot="3">Work</li>
+      </ol>
+
+      <section class="wizard-step is-current" data-step="1" aria-label="Step 1 of 3: customer and vehicle">
+        <div class="form-section car-picker hidden" id="carPicker">
+          <div class="section-heading">
+            <div>
+              <h3>Cars you've had in</h3>
+              <p>Tap one and only that car stays. Or fill in a new customer below.</p>
+            </div>
+          </div>
+          <div class="car-chips" id="carChips"></div>
+        </div>
+
+        <div class="picked-car hidden" id="pickedCar">
           <div>
-            <h3>Cars you've had in</h3>
-            <p>Tap one to fill the customer and vehicle straight from the ledger.</p>
+            <p class="eyebrow">Customer &amp; vehicle</p>
+            <strong id="pickedCarTitle"></strong>
+            <span id="pickedCarOwner"></span>
+          </div>
+          <div class="picked-car-actions">
+            <button class="button button-quiet button-compact" id="editPickedCar" type="button">Edit</button>
+            <button class="button button-quiet button-compact" id="changeCarButton" type="button">Change</button>
           </div>
         </div>
-        <div class="car-chips" id="carChips"></div>
-      </div>
 
-      <div class="form-section">
-        <h3>Customer</h3>
-        <div class="form-grid">
-          <label class="field field-wide">
-            <span>Customer name</span>
-            <input name="customerName" autocomplete="name" required>
-          </label>
-          <label class="field field-wide">
-            <span>Customer phone</span>
-            <input name="customerPhone" type="tel" autocomplete="tel" inputmode="tel" placeholder="406 555 0147">
-          </label>
-          <label class="field field-wide">
-            <span>Customer email</span>
-            <input name="customerEmail" type="email" autocomplete="email" inputmode="email">
-          </label>
-        </div>
-      </div>
-
-      <div class="form-section">
-        <h3>Vehicle</h3>
-        <div class="form-grid vehicle-grid">
-          <label class="field">
-            <span>Year</span>
-            <input name="vehicleYear" inputmode="numeric" maxlength="4" placeholder="2018">
-          </label>
-          <label class="field">
-            <span>Make</span>
-            <input name="vehicleMake" required placeholder="Ford">
-          </label>
-          <label class="field">
-            <span>Model</span>
-            <input name="vehicleModel" required placeholder="F-150">
-          </label>
-          <label class="field">
-            <span>Plate</span>
-            <input name="vehiclePlate" autocapitalize="characters">
-          </label>
-        </div>
-      </div>
-
-      <div class="form-section">
-        <h3>Agreed work</h3>
-        <div class="form-grid">
-          <label class="field field-wide">
-            <span>Work description</span>
-            <textarea name="agreedWork" rows="4" required placeholder="Diagnose no-start condition and replace the agreed failed component."></textarea>
-          </label>
-          <label class="field">
-            <span>Labor rate / hour</span>
-            <span class="money-input"><b>$</b><input name="laborRate" inputmode="decimal" required placeholder="125.00"></span>
-          </label>
-        </div>
-      </div>
-
-      <div class="form-section">
-        <div class="section-heading">
-          <div>
-            <h3>Approved materials</h3>
-            <p>List the parts and supplies needed for the job. Prices come from receipts later.</p>
+        <div class="form-section" id="newCustomerFields">
+          <h3 id="customerHeading">New customer</h3>
+          <input type="hidden" name="customerName">
+          <div class="form-grid">
+            <label class="field">
+              <span>First name</span>
+              <input id="customerFirst" autocomplete="given-name">
+            </label>
+            <label class="field">
+              <span>Last name</span>
+              <input id="customerLast" autocomplete="family-name">
+            </label>
+            <label class="field field-wide">
+              <span>Phone</span>
+              <input name="customerPhone" type="tel" autocomplete="tel" inputmode="tel" placeholder="406 555 0147">
+            </label>
+            <label class="field field-wide">
+              <span>Email</span>
+              <input name="customerEmail" type="email" autocomplete="email" inputmode="email">
+            </label>
           </div>
-          <button class="text-button" id="addMaterialButton" type="button">+ Add material</button>
+          <h3>Vehicle</h3>
+          <div class="form-grid vehicle-grid">
+            <label class="field">
+              <span>Year</span>
+              <input name="vehicleYear" inputmode="numeric" maxlength="4" placeholder="2018">
+            </label>
+            <label class="field">
+              <span>Make</span>
+              <input name="vehicleMake" required placeholder="Ford">
+            </label>
+            <label class="field">
+              <span>Model</span>
+              <input name="vehicleModel" required placeholder="F-150">
+            </label>
+            <label class="field">
+              <span>Plate</span>
+              <input name="vehiclePlate" autocapitalize="characters">
+            </label>
+          </div>
         </div>
-        <div id="materialRows"></div>
-      </div>
+
+        <div class="form-section visit-fields">
+          <div class="form-grid">
+            <label class="field field-wide">
+              <span>VIN</span>
+              <input name="vehicleVin" autocapitalize="characters" autocomplete="off" maxlength="17" placeholder="17 characters, on the dash or door jamb">
+            </label>
+            <label class="field">
+              <span>Mileage today</span>
+              <input name="vehicleOdometer" inputmode="numeric" autocomplete="off" placeholder="84,210">
+            </label>
+          </div>
+        </div>
+        <div class="wizard-nav">
+          <button class="button button-gold" type="button" data-wizard-go="2">Next: what are we doing? →</button>
+        </div>
+      </section>
+
+      <section class="wizard-step" data-step="2" aria-label="Step 2 of 3: repair or inspection">
+        <h3 class="wizard-question">What are we doing?</h3>
+        <input type="hidden" name="jobType">
+        <div class="job-type-choices">
+          <button class="job-type-choice" type="button" data-job-type="repair"><strong>Repair work</strong><span>Estimate it, then fix it</span></button>
+          <button class="job-type-choice" type="button" data-job-type="inspection"><strong>Inspection</strong><span>Walk-around or pre-purchase</span></button>
+        </div>
+        <div class="wizard-nav">
+          <button class="button button-quiet" type="button" data-wizard-go="1">← Back</button>
+        </div>
+      </section>
+
+      <section class="wizard-step" data-step="3" aria-label="Step 3 of 3: the work">
+        <div class="form-section hidden" id="inspectionKindSection">
+          <h3>What kind of inspection?</h3>
+          <input type="hidden" name="inspectionKind">
+          <div class="job-type-choices">
+            <button class="job-type-choice" type="button" data-inspection-kind="walkaround"><strong>Walk-around</strong></button>
+            <button class="job-type-choice" type="button" data-inspection-kind="prepurchase"><strong>Pre-purchase</strong></button>
+          </div>
+        </div>
+        <div class="form-section">
+          <h3 id="workHeading">What work are you doing?</h3>
+          <div class="form-grid">
+            <label class="field field-wide">
+              <span id="workLabel">Work description</span>
+              <textarea name="agreedWork" rows="4" required placeholder="Front brakes grinding. Pads and rotors."></textarea>
+            </label>
+            <div class="field field-wide">
+              <span>Labor rate</span>
+              <div class="rate-chips" id="wizardRates"></div>
+            </div>
+            <label class="field">
+              <span>Labor rate / hour</span>
+              <span class="money-input"><b>$</b><input name="laborRate" inputmode="decimal" required placeholder="125.00"></span>
+            </label>
+          </div>
+        </div>
+        <details class="form-section wizard-parts" id="wizardParts">
+          <summary>Parts to pick up (optional)</summary>
+          <div class="section-heading">
+            <div>
+              <p>A checklist only. Prices come from the estimate and your receipts.</p>
+            </div>
+            <button class="text-button" id="addMaterialButton" type="button">+ Add part</button>
+          </div>
+          <div id="materialRows"></div>
+        </details>
+      </section>
 
       <p class="form-error hidden" id="jobFormError"></p>
       <p class="time-edit-note">This draft auto-saves as you type. Save (top right) or Create job writes it to the ledger for good.</p>
       <div class="sheet-actions">
         <button class="button button-quiet" id="cancelJobButton" type="button">Cancel</button>
-        <button class="button button-gold" type="submit">Create job</button>
+        <button class="button button-gold wizard-create" id="createJobButton" type="submit">Create job</button>
       </div>
     </form>
   </dialog>
@@ -259,6 +325,71 @@
     </div>
   </dialog>
 
+  <dialog class="sheet settings-sheet" id="settingsDialog">
+    <div class="sheet-header">
+      <div>
+        <p class="eyebrow">Shop settings</p>
+        <h2>Rates, markup &amp; fine print</h2>
+      </div>
+      <button class="icon-button" type="button" aria-label="Close" data-close-dialog>×</button>
+    </div>
+    <div id="settingsBody"></div>
+    <div class="sheet-actions">
+      <button class="button button-quiet" type="button" data-close-dialog>Cancel</button>
+      <button class="button button-gold" id="settingsSave" type="button">Save settings</button>
+    </div>
+  </dialog>
+
+  <dialog class="sheet stripe-sheet" id="docSwitchDialog">
+    <div class="sheet-header">
+      <div>
+        <p class="eyebrow">Document</p>
+        <h2 id="docSwitchTitle">Convert this estimate to an invoice?</h2>
+      </div>
+      <button class="icon-button" type="button" aria-label="Close" data-close-dialog>×</button>
+    </div>
+    <p id="docSwitchBody"></p>
+    <div class="sheet-actions">
+      <button class="button button-quiet" type="button" data-close-dialog>Cancel</button>
+      <button class="button button-gold" id="docSwitchConfirm" type="button">Convert</button>
+    </div>
+  </dialog>
+
+  <dialog class="sheet stripe-sheet" id="finishCheckDialog">
+    <div class="sheet-header">
+      <div>
+        <p class="eyebrow">Finish invoice</p>
+        <h2>Invoice check</h2>
+      </div>
+      <button class="icon-button" type="button" aria-label="Close" data-close-dialog>×</button>
+    </div>
+    <div id="finishCheckBody"></div>
+    <div class="sheet-actions">
+      <button class="button button-quiet" type="button" data-close-dialog>Back to work order</button>
+      <button class="button button-gold" id="finishCheckFile" type="button">File invoice</button>
+    </div>
+  </dialog>
+
+  <dialog class="sheet stripe-sheet" id="paymentAccountDialog">
+    <div class="sheet-header">
+      <div>
+        <p class="eyebrow">Get paid</p>
+        <h2>Add or connect your payment account?</h2>
+      </div>
+      <button class="icon-button" type="button" aria-label="Close" data-close-dialog>×</button>
+    </div>
+    <p>Card payments through Stripe are not connected yet. Set up Stripe once and every invoice gets a card link built for you, or paste your own payment link (Square, PayPal, Venmo) to send now.</p>
+    <p><a class="button button-quiet" href="https://dashboard.stripe.com/register" target="_blank" rel="noopener">Connect Stripe</a></p>
+    <label class="field"><span>Your payment link</span><input id="paymentAccountUrl" type="url" inputmode="url" placeholder="https://square.link/..." autocomplete="off"></label>
+    <div class="sheet-actions">
+      <button class="button button-quiet" type="button" data-close-dialog>Not now</button>
+      <button class="button button-gold" id="paymentAccountSend" type="button">Save &amp; send payment link</button>
+    </div>
+  </dialog>
+
+  <button class="fab fab-top" id="toTopButton" type="button" aria-label="Back to the top" hidden><span aria-hidden="true">↑</span></button>
+  <button class="fab fab-gear" id="settingsButton" type="button" aria-label="Shop settings: labor rates, markup and fine print"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2.1-1.6a.5.5 0 0 0 .1-.6l-2-3.5a.5.5 0 0 0-.6-.2l-2.5 1a7.4 7.4 0 0 0-1.7-1l-.4-2.6a.5.5 0 0 0-.5-.5h-4a.5.5 0 0 0-.5.4l-.4 2.7a7.4 7.4 0 0 0-1.7 1l-2.5-1a.5.5 0 0 0-.6.2l-2 3.5a.5.5 0 0 0 .1.6L4.6 11a7.6 7.6 0 0 0 0 2l-2.1 1.6a.5.5 0 0 0-.1.6l2 3.5a.5.5 0 0 0 .6.2l2.5-1a7.4 7.4 0 0 0 1.7 1l.4 2.6a.5.5 0 0 0 .5.5h4a.5.5 0 0 0 .5-.4l.4-2.7a7.4 7.4 0 0 0 1.7-1l2.5 1a.5.5 0 0 0 .6-.2l2-3.5a.5.5 0 0 0-.1-.6ZM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></svg></button>
+
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
   <script src="./brand.js"></script>
@@ -268,6 +399,7 @@
   <script src="./assistant.js"></script>
   <script src="./vendor/qrcode/qrcode.js"></script>
   <script src="./shop-extras.js"></script>
+  <script src="./job-flow.js"></script>
   <script src="./app.js"></script>
   <script src="./ui-labels.js"></script>
 </body>

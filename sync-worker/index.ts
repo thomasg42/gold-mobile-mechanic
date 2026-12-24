@@ -969,6 +969,9 @@ async function portalCustomers(env: Env): Promise<PortalCustomer[]> {
       invoiceNumber: invoice.invoiceNumber,
       createdAt: invoice.createdAt,
       vehicle,
+      vehicleVin: portalVin(job.vehicleVin),
+      // The terms the invoice was filed with (snapshotted on the phone).
+      finePrint: String(invoice.finePrint || "").slice(0, 4000),
       agreedWork: job.agreedWork || "",
       suggestions: job.suggestions || "",
       laborCents: invoice.laborCents ?? 0,
@@ -1075,13 +1078,24 @@ async function findEstimateJob(
   return null;
 }
 
+/** A VIN is letters and digits only, at most 17; anything else is dropped. */
+function portalVin(value: unknown): string {
+  return String(value ?? "").replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 17);
+}
+
 function publicEstimate(job: Record<string, unknown>) {
   const estimate = job.estimate as Record<string, unknown>;
   const lines = (Array.isArray(estimate.lines) ? estimate.lines : []) as Array<Record<string, unknown>>;
   return {
-    estimateNumber: String(job.id || "").replace(/^GMM-/, "GMM-EST-"),
+    // The shop's own prefix (GMM, BFS...) gets -EST-, matching the paper the
+    // phone prints; website-booking ids (WEB-...) stay as they are, as there.
+    estimateNumber: String(job.id || "").replace(/^(?!WEB-)([A-Z]{2,5})-(?!EST-)/, "$1-EST-"),
     firstName: String(job.customerName || "").trim().split(/\s+/)[0] || "",
     vehicle: [job.vehicleYear, job.vehicleMake, job.vehicleModel].filter(Boolean).join(" "),
+    vehicleVin: portalVin(job.vehicleVin),
+    // The shop's own terms, as they stood when the estimate was sent: the
+    // customer reads them before signing.
+    finePrint: String(estimate.finePrint || "").slice(0, 4000),
     sentAt: estimate.sentAt || null,
     status: estimate.status,
     respondedAt: estimate.respondedAt || null,

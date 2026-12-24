@@ -451,11 +451,11 @@ test("Talk to Anya fills the real sheet, saves only on a yes, and starts the clo
 
   await settle(() => !doc.getElementById("talkRow").classList.contains("hidden"), "her buttons to appear");
   assert.ok(!doc.getElementById("shopAgentButton").classList.contains("hidden"));
-  assert.match(doc.getElementById("talkItInButton").textContent, /Ask Anya to create invoice/);
+  assert.match(doc.getElementById("talkItInButton").textContent, /Ask Anya to start the job/);
   assert.match(doc.getElementById("shopAgentButton").textContent, /Ask Anya/);
 
   const addInvoice = doc.getElementById("newJobButton");
-  assert.match(addInvoice.textContent.trim(), /Add invoice/);
+  assert.match(addInvoice.textContent.trim(), /New job/);
   assert.equal(doc.getElementById("voiceNewJobButton"), null,
     "the old scripted new-job-by-voice button is gone, not merely hidden");
 

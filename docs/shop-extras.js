@@ -494,12 +494,14 @@
 
   function vehicleExtrasFields(job) {
     return `
+      <label class="field field-wide"><span>VIN</span><input data-job-field="vehicleVin" autocapitalize="characters" maxlength="17" value="${escapeHtml(job.vehicleVin || "")}" placeholder="17 characters"></label>
       <label class="field"><span>Odometer</span><input data-job-field="vehicleOdometer" inputmode="numeric" value="${escapeHtml(job.vehicleOdometer || "")}" placeholder="84,210"></label>
       <label class="field"><span>Unit #</span><input data-job-field="vehicleUnit" value="${escapeHtml(job.vehicleUnit || "")}" placeholder="Fleet unit"></label>`;
   }
 
   function vehicleExtrasReadout(job) {
     return `
+      <div class="readout-row"><span class="detail-label">VIN</span><strong>${escapeHtml(job.vehicleVin || "Not entered")}</strong></div>
       <div class="readout-row"><span class="detail-label">Odometer</span><strong>${escapeHtml(job.vehicleOdometer || "Not entered")}</strong></div>
       ${job.vehicleUnit ? `<div class="readout-row"><span class="detail-label">Unit #</span><strong>${escapeHtml(job.vehicleUnit)}</strong></div>` : ""}`;
   }
@@ -749,6 +751,10 @@
           note: rootEl.querySelector("#paymentNoteInput").value.trim(),
           voided: false
         }];
+        // Clear only a committed entry, synchronously before the async
+        // redraw. A second tap cannot reuse the previous amount.
+        rootEl.querySelector("#paymentAmountInput").value = "";
+        rootEl.querySelector("#paymentNoteInput").value = "";
         save();
         api.notify(`${money(amount)} recorded.`);
       });
@@ -783,6 +789,7 @@
           return;
         }
         job.serviceReminders = [...normalizeReminders(job.serviceReminders), { id: api.uid(), label, dueDate: dueDateValue, dueMiles: miles || 0, done: false, voided: false }];
+        for (const field of rem.querySelectorAll("input")) field.value = "";
         save();
       });
     }

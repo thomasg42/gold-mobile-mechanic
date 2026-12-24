@@ -1,0 +1,427 @@
+/* Guided job flow (job-flow.js + the tabbed work order in app.js).
+   Working-tool screens: no animation between him and a tap. Every target is
+   at least 48px for one cold or greasy hand. */
+
+[hidden] { display: none !important; }
+
+/* Room under the last card for the two round buttons on the right. */
+.page { padding-bottom: calc(150px + env(safe-area-inset-bottom)); }
+
+/* ---------- Work order tabs: one open at a time, arrow on the right ---------- */
+.wo-tabs { display: grid; gap: 12px; margin-top: 22px; }
+.wo-tab {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(255, 254, 251, 0.93);
+  box-shadow: 0 14px 34px rgba(26, 23, 15, 0.055);
+}
+.wo-tab-head { margin: 0; font: inherit; }
+.wo-tab.is-open .wo-tab-head {
+  /* The open tab's arrow rides under the top bar while he scrolls through it. */
+  position: sticky;
+  top: var(--topbar-h, 76px);
+  z-index: 20;
+}
+.wo-tab-toggle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  grid-template-areas: "title arrow" "summary arrow";
+  align-items: center;
+  width: 100%;
+  min-height: 64px;
+  padding: 12px 10px 12px 18px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--white);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.wo-tab.is-open .wo-tab-toggle {
+  border-bottom: 1px solid var(--line);
+  border-radius: 14px 14px 0 0;
+  background: var(--ink);
+  color: var(--white);
+}
+.wo-tab-title { grid-area: title; font-size: 17px; font-weight: 800; }
+.wo-tab-summary {
+  grid-area: summary;
+  overflow: hidden;
+  color: var(--slate);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wo-tab.is-open .wo-tab-summary { color: var(--gold-light); }
+.wo-tab-arrow {
+  grid-area: arrow;
+  justify-self: center;
+  width: 14px;
+  height: 14px;
+  margin-top: -6px;
+  border-right: 3px solid currentColor;
+  border-bottom: 3px solid currentColor;
+  transform: rotate(45deg);
+}
+.wo-tab.is-open .wo-tab-arrow { margin-top: 6px; transform: rotate(-135deg); }
+.wo-tab-toggle:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
+.wo-tab-panel { display: grid; gap: 14px; padding: 14px; }
+.wo-tab-panel > .content-card { box-shadow: none; }
+.tab-next { justify-content: flex-end; }
+.tab-next .button { min-height: 48px; }
+
+/* ---------- Estimate | Invoice bubble ---------- */
+.doc-switch {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+}
+.doc-switch-label { padding: 0 8px 0 10px; color: var(--slate); font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: .06em; }
+.doc-switch-option {
+  min-height: 48px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.doc-switch-option.is-on { background: var(--ink); color: var(--gold-light); }
+.doc-estimate-record { border: 1px solid var(--line); border-radius: 14px; background: var(--white); }
+.doc-estimate-record > summary { display: flex; align-items: center; min-height: 52px; padding: 0 16px; font-weight: 800; cursor: pointer; }
+.doc-estimate-record > .content-card { border: 0; }
+
+/* ---------- Estimate lines: each its own box ---------- */
+.line-box {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--white);
+}
+.line-box.is-labor { border-left: 4px solid var(--blue); }
+.line-box.is-part { border-left: 4px solid var(--gold); }
+.stepper { display: grid; grid-template-columns: 48px minmax(0, 1fr) 48px; gap: 6px; align-items: center; }
+.stepper input { min-width: 0; text-align: center; }
+.stepper .money-input { min-width: 0; }
+.step-button {
+  min-height: 48px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.line-math { grid-column: 1 / -1; margin: 0; color: var(--slate); font-size: 13px; }
+.estimate-pricing { display: grid; gap: 8px; margin: 12px 0; }
+.rate-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.rate-chip {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--white);
+  color: var(--ink);
+  font-weight: 700;
+  cursor: pointer;
+}
+.rate-chip.is-on { border-color: var(--ink); background: var(--ink); color: var(--gold-light); }
+.estimate-extras { margin: 10px 0; }
+.estimate-extras > summary,
+.estimate-profit > summary { display: flex; align-items: center; min-height: 48px; font-weight: 800; cursor: pointer; }
+
+/* ---------- Inspection → Recommend ---------- */
+.recommend-list { display: grid; gap: 8px; margin: 12px 0; padding: 0; list-style: none; }
+.recommend-item {
+  display: grid;
+  grid-template-columns: 28px auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--white);
+  cursor: pointer;
+}
+.recommend-item input { width: 24px; height: 24px; }
+
+/* ---------- Vehicle history ---------- */
+.vehicle-history { display: grid; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
+.vehicle-history-row {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--white);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.vehicle-history-row small { color: var(--slate); }
+
+/* ---------- Gear and back-to-top: fixed, bottom right ---------- */
+.fab {
+  position: fixed;
+  z-index: 60;
+  right: max(16px, env(safe-area-inset-right));
+  display: grid;
+  width: 56px;
+  height: 56px;
+  place-items: center;
+  border: 1px solid rgba(241, 215, 131, 0.5);
+  border-radius: 50%;
+  background: var(--ink);
+  color: var(--gold-light);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+  font-size: 24px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.fab-gear { bottom: calc(16px + env(safe-area-inset-bottom)); }
+.fab-top { bottom: calc(82px + env(safe-area-inset-bottom)); }
+.fab:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; }
+/* Toasts sit left of the round buttons instead of on top of them. */
+.toast { right: 84px; max-width: min(360px, calc(100% - 102px)); }
+
+/* ---------- Settings sheet ---------- */
+.settings-block { margin: 14px 0; }
+.settings-block h3 { margin: 0 0 4px; }
+.rate-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto auto;
+  align-items: end;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.rate-default { display: flex; align-items: center; gap: 6px; min-height: 48px; font-weight: 700; }
+.rate-default input { width: 22px; height: 22px; }
+.rate-row .text-button { min-height: 48px; }
+.settings-rate-add { flex-wrap: wrap; }
+.pct-input { display: flex; align-items: center; gap: 6px; }
+.pct-input input { min-width: 0; flex: 1; }
+.pct-input b { color: var(--slate); }
+.settings-example { padding: 10px 12px; border-radius: 10px; background: var(--paper); }
+@media (max-width: 520px) {
+  .rate-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .doc-switch { grid-template-columns: 1fr 1fr; border-radius: 18px; }
+  .doc-switch-label { grid-column: 1 / -1; padding-top: 4px; }
+}
+
+/* ---------- New job wizard: one question per step ---------- */
+.wizard-step { display: none; }
+.wizard-step.is-current,
+.wizard-all .wizard-step { display: block; }
+.wizard-progress {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+  counter-reset: wizard;
+}
+.wizard-progress li {
+  counter-increment: wizard;
+  padding: 8px 6px;
+  border-bottom: 3px solid var(--line);
+  color: var(--slate);
+  font-size: 13px;
+  font-weight: 800;
+  text-align: center;
+}
+.wizard-progress li::before { content: counter(wizard) ". "; }
+.wizard-progress li.is-current { border-color: var(--gold); color: var(--ink); }
+.wizard-progress li.is-done { border-color: var(--gold-dark); color: var(--gold-dark); }
+.wizard-all .wizard-progress { display: none; }
+.wizard-nav { display: flex; justify-content: flex-end; gap: 10px; margin: 16px 0 4px; }
+.wizard-nav .button { min-height: 52px; }
+.wizard-question { margin: 6px 0 14px; font-size: 22px; }
+.job-type-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.job-type-choice {
+  display: grid;
+  gap: 4px;
+  align-content: center;
+  min-height: 96px;
+  padding: 14px;
+  border: 2px solid var(--line);
+  border-radius: 14px;
+  background: var(--white);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.job-type-choice strong { font-size: 18px; }
+.job-type-choice span { color: var(--slate); font-size: 13px; }
+.job-type-choice.is-on { border-color: var(--ink); background: var(--ink); color: var(--gold-light); }
+.job-type-choice.is-on span { color: var(--gold-light); }
+.picked-car {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 14px;
+  padding: 14px;
+  border: 2px solid var(--gold);
+  border-radius: 14px;
+  background: var(--white);
+}
+.picked-car > div:first-child { display: grid; gap: 2px; min-width: 0; }
+.picked-car strong { font-size: 18px; }
+.picked-car span { color: var(--slate); font-size: 13px; overflow-wrap: anywhere; }
+.picked-car-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.picked-car-actions .button { min-height: 44px; }
+.wizard-parts > summary { display: flex; align-items: center; min-height: 48px; font-weight: 800; cursor: pointer; }
+@media (max-width: 360px) {
+  .job-type-choices { grid-template-columns: 1fr; }
+  .picked-car { flex-direction: column; align-items: stretch; }
+}
+
+/* ---------- Home: 1 Clients & vehicles · 2 Job cards · 3 Appointments ---------- */
+.home-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.home-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 8px 10px;
+  border-radius: 16px;
+  line-height: 1.15;
+  text-align: left;
+}
+.home-tab b {
+  display: grid;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border-radius: 50%;
+  background: rgba(241, 215, 131, 0.18);
+  color: var(--gold-light);
+  font-size: 15px;
+}
+.home-tab.is-active b { background: var(--ink); color: var(--gold-light); }
+@media (max-width: 400px) {
+  .home-tab { flex-direction: column; gap: 4px; font-size: 12px; text-align: center; }
+}
+.appointments-grid { display: grid; gap: 16px; }
+
+/* Client list → profile → vehicle page (dark cards on the board) */
+.client-search input {
+  width: 100%;
+  min-height: 52px;
+  padding: 0 16px;
+  border: 1px solid var(--line-dark);
+  border-radius: 14px;
+  background: var(--ink-soft);
+  color: var(--white);
+  font-size: 16px;
+}
+.customer-card:has(> .client-row:not([hidden])) { padding: 0; }
+.client-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 72px;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 18px;
+  background: transparent;
+  color: var(--paper);
+  text-align: left;
+  cursor: pointer;
+}
+.client-avatar {
+  display: grid;
+  width: 48px;
+  height: 48px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--gold);
+  color: var(--ink);
+  font-weight: 800;
+}
+.client-row-text { display: grid; gap: 2px; min-width: 0; }
+.client-row-text strong { overflow: hidden; font-size: 17px; text-overflow: ellipsis; white-space: nowrap; }
+.client-row-text small, .client-row-meta { color: #a9adb1; font-size: 13px; }
+.client-row-meta { text-align: right; }
+.client-row-meta b { color: var(--gold-light); }
+.client-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.client-actions .button { min-height: 44px; }
+.client-money {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px dashed var(--line-dark);
+  border-radius: 12px;
+  text-align: center;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: #a9adb1;
+}
+.client-money strong { display: block; color: var(--white); font-size: 17px; letter-spacing: 0; text-transform: none; }
+.client-money .is-paid strong { color: #7fd1a8; }
+.client-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 10px; }
+.client-tab {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line-dark);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--paper);
+  font-weight: 700;
+  cursor: pointer;
+}
+.client-tab b { margin-left: 4px; color: var(--gold-light); }
+.client-tab.is-active { border-color: var(--gold); background: var(--gold); color: var(--ink); }
+.client-tab.is-active b { color: var(--ink); }
+.client-docs { display: grid; gap: 8px; }
+.client-doc-row, .client-vehicle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 60px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-dark);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--paper);
+  text-align: left;
+  cursor: pointer;
+}
+.client-doc-row > span:first-child, .client-vehicle { min-width: 0; }
+.client-doc-row small, .client-vehicle small { display: block; overflow: hidden; color: #a9adb1; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.client-doc-right { flex: 0 0 auto; color: var(--gold-light); font-size: 13px; font-weight: 700; text-align: right; }
+.client-vehicle { display: grid; justify-content: stretch; gap: 2px; margin-bottom: 8px; }
+.customer-card .detail-label { color: #a9adb1; }
+.customer-card .history-empty { color: #a9adb1; }
+.vehicle-page-title { margin: 10px 0 8px; font-size: 22px; }
+.vehicle-info .readout-row { align-items: center; }
+.vin-text { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .03em; overflow-wrap: anywhere; }
+.vehicle-reminders { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.vehicle-reminders li { display: flex; justify-content: space-between; gap: 10px; padding: 10px 14px; border: 1px solid var(--line-dark); border-radius: 12px; }
+.vehicle-reminders li.is-overdue { border-color: #c46a5e; }
+.appointments-sub { margin: 18px 0 8px; font-size: 16px; }
+.appointments-card .client-doc-row { border-color: var(--line); background: var(--white); color: var(--ink); }
+.appointments-card .client-doc-row small { color: var(--slate); }
+.appointments-card .client-doc-right { color: var(--gold-dark); }
+.appointments-reminders { margin-top: 16px; }

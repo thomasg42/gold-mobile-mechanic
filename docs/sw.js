@@ -1,13 +1,15 @@
-const CACHE = "gold-mobile-mechanic-v42-inspection-open";
+const CACHE = "gold-mobile-mechanic-v44-guided-job-flow";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css",
   "./visual-polish.css",
+  "./job-flow.css",
   "./ui-labels.js",
   "./brand.js",
   "./app.js",
   "./shop-extras.js",
+  "./job-flow.js",
   "./vendor/qrcode/qrcode.js",
   "./sync-auth.js",
   "./voice-config.js",

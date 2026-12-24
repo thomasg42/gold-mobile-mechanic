@@ -4,6 +4,10 @@
 
 [hidden] { display: none !important; }
 
+/* A jump to a card or field stops below the top bar and the open tab's
+   riding header (64px), not under them. */
+html { scroll-padding-top: calc(var(--topbar-h, 76px) + 72px); }
+
 /* Room under the last card for the two round buttons on the right. */
 .page { padding-bottom: calc(150px + env(safe-area-inset-bottom)); }
 

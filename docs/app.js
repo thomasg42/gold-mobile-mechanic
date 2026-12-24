@@ -105,6 +105,17 @@
   let selectedJobId = null;
   let boardReturn = null;
   let renderVersion = 0;
+  // The open work order's id while its boxes were drawn from a copy the cloud
+  // has since replaced. Its autosave holds off until the redraw (see
+  // syncFromCloud): saving those boxes would put the old values back.
+  let staleWorkOrder = null;
+  // He typed or picked something on the open work order since it was drawn.
+  // Only then does a cloud sync save the boxes first: reading back a page he
+  // never touched can still tidy a field (a book-time line gains its
+  // adjustment), and that alone must not count as his newer change.
+  let workOrderTyped = false;
+  // The cloud has answered (or failed to) at least once since the app opened.
+  let firstSyncDone = false;
   // Pending forms are private to this tab and work order. Never put a payment
   // into the ledger just because the user switched cards or pressed Back.
   const workOrderDrafts = new Map();
@@ -597,10 +608,11 @@
     return run;
   }
 
+  /** Resolves true when the cloud brought anything this phone did not have. */
   async function syncFromCloud() {
     if (!navigator.onLine) {
       setSyncStatus("pending");
-      return;
+      return false;
     }
 
     setSyncStatus("syncing");
@@ -608,14 +620,28 @@
     const payload = await response.json();
     const remoteJobs = Array.isArray(payload.jobs) ? payload.jobs.map(normalizeJob) : [];
     const remoteIds = new Set(remoteJobs.map((job) => job.id));
+    // Whatever he typed on the open job while this request was in the air is
+    // his newest change. Saving it now queues the job, so the cloud copy below
+    // cannot overwrite it: the same rule as any change made without signal.
+    if (workOrderTyped) flushOpenJobAutosave?.();
     const pendingIds = new Set(pendingJobIds());
     const deleteIds = new Set(pendingDeletes());
+    let changed = false;
 
     remoteJobs.forEach((remote) => {
       if (deleteIds.has(remote.id)) return;
       const local = findJob(remote.id);
-      if (!local || !pendingIds.has(remote.id)) replaceJob(remote);
+      if (local && pendingIds.has(remote.id)) return;
+      const before = local ? JSON.stringify(local) : "";
+      replaceJob(remote);
+      if (JSON.stringify(findJob(remote.id)) === before) return;
+      changed = true;
+      if (remote.id === selectedJobId) staleWorkOrder = remote.id;
     });
+    // The open work order was drawn from the old copy, and its autosave
+    // compares the boxes with the record: one scroll would write the old
+    // values back over the newer copy. Redraw it from the new copy now.
+    if (staleWorkOrder && staleWorkOrder === selectedJobId) void renderJob();
 
     state.jobs.forEach((local) => {
       if (deleteIds.has(local.id)) return;
@@ -630,6 +656,7 @@
     saveState();
     await flushSyncQueue();
     setSyncStatus("synced");
+    return changed;
   }
 
   function uid() {
@@ -2495,6 +2522,9 @@
   let openVehicleKey = "";
   let clientTab = "vehicles";
   let vehicleTab = "history";
+  // Where he was in the list when he opened a client: "All clients" goes
+  // back there, on that client's row, as Back does on the job cards.
+  let clientReturn = null;
   const squashKey = (value) => String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 
   /** One entry per actual vehicle: jobs that share a VIN, a plate or a year/make/model. */
@@ -2749,6 +2779,7 @@
       }
       const openButton = target.closest("[data-client-open]");
       if (openButton) {
+        clientReturn = { id: openButton.dataset.clientOpen, y: window.scrollY || 0 };
         openClientId = openButton.dataset.clientOpen;
         openVehicleKey = "";
         clientTab = "vehicles";
@@ -2757,9 +2788,16 @@
         return;
       }
       if (target.closest("[data-client-back]")) {
+        const back = clientReturn;
+        clientReturn = null;
         openClientId = "";
         openVehicleKey = "";
         renderCustomerBoard();
+        if (back) {
+          [...grid.querySelectorAll("[data-client-open]")].find((el) => el.dataset.clientOpen === back.id)
+            ?.focus?.({ preventScroll: true });
+          window.scrollTo?.({ top: back.y, behavior: "instant" });
+        }
         return;
       }
       const tabButton = target.closest("[data-client-tab]");
@@ -2908,7 +2946,16 @@
       .filter((job) => !EXTRAS || EXTRAS.matchesFilter(job, billingFilter));
 
     if (!allJobs.length) {
-      $("jobGrid").innerHTML = `
+      // Nothing on this phone yet (a new phone, or Safari cleared its storage)
+      // and the cloud has not answered: his jobs may be on their way, so never
+      // tell him there are none before the cloud has said so.
+      const waiting = !firstSyncDone && navigator.onLine;
+      $("jobGrid").innerHTML = waiting ? `
+        <div class="empty-state">
+          <strong>Getting your jobs from the cloud…</strong>
+          <p>They show up here as soon as the signal brings them. You can start a new job now.</p>
+          <button class="button button-dark" id="emptyNewJob" type="button">New job</button>
+        </div>` : `
         <div class="empty-state">
           <strong>No work orders yet.</strong>
           <p>Create the first job when you arrive. The timer, receipts, notes, and final invoice will stay together.</p>
@@ -3330,11 +3377,15 @@
       </ol>`;
   }
 
+  // Boxes on the work order that are not part of the job until he taps their
+  // own button: a payment or a reminder being typed.
+  const WORK_ORDER_FIELD_IDS = ["paymentAmountInput", "paymentNoteInput", "paymentMethodSelect", "paymentDateInput",
+    "reminderLabelInput", "reminderDateInput", "reminderMilesInput"];
+
   function rememberWorkOrder(id) {
     readTimeSheetDrafts();
     const fields = {};
-    for (const key of ["paymentAmountInput", "paymentNoteInput", "paymentMethodSelect", "paymentDateInput",
-      "reminderLabelInput", "reminderDateInput", "reminderMilesInput"]) {
+    for (const key of WORK_ORDER_FIELD_IDS) {
       if ($(key)) fields[key] = $(key).value;
     }
     const panels = Array.from(jobView.querySelectorAll("details"), el =>
@@ -3849,6 +3900,8 @@
       </section>`;
 
     restoreWorkOrder(job.id);
+    if (staleWorkOrder === job.id) staleWorkOrder = null;
+    workOrderTyped = false;
     bindJobEvents(job);
     updateLiveTimer();
     if (restoreFocus) restoreFocus();
@@ -3859,7 +3912,13 @@
     const field = document.activeElement;
     if (!field?.matches("input,textarea,select") || !jobView.contains(field)) return;
     const viewport = window.visualViewport;
-    const top = (viewport?.offsetTop || 0) + (document.querySelector(".topbar")?.offsetHeight || 0);
+    const bar = document.querySelector(".topbar")?.offsetHeight || 0;
+    // The open tab's header rides under the bar while he scrolls through the
+    // tab, so it covers the top of the screen too. In its own place, above
+    // the field, it covers nothing.
+    const head = field.closest(".wo-tab.is-open")?.querySelector(".wo-tab-head")?.getBoundingClientRect?.();
+    const riding = head && head.top <= bar + 1 ? head.height : 0;
+    const top = (viewport?.offsetTop || 0) + bar + riding;
     const bottom = (viewport?.offsetTop || 0) + (viewport?.height || window.innerHeight);
     const box = field.getBoundingClientRect();
     if (box.bottom > bottom - 8 || box.top < top + 8) {
@@ -3880,6 +3939,8 @@
     },
     { passive: true }
   );
+  jobView.addEventListener("input", () => { workOrderTyped = true; });
+  jobView.addEventListener("change", () => { workOrderTyped = true; });
   jobView.addEventListener("focusout", () => {
     if (typeof flushOpenJobAutosave !== "function") return;
     setTimeout(() => {
@@ -4268,6 +4329,9 @@
 
     function flushJobAutosave() {
       if (job.status === "invoiced") return false;
+      // These boxes still show a copy the cloud has replaced; the redraw is on
+      // its way. Saving them now would undo the newer copy.
+      if (staleWorkOrder === job.id) return false;
       // Every panel is asked, deliberately without `||`: short-circuiting meant
       // that editing the suggestions and the labor rate in one visit saved only
       // the suggestions, and the rate was silently thrown away on the next
@@ -5345,8 +5409,13 @@
     else if (event.target.name === "jobType") applyJobType(event.target.value);
   });
 
-  async function openNewJob() {
-    if (await ensureCloudSync()) openJobDialog();
+  function openNewJob() {
+    // The form opens on the tap, signal or not. Waiting on the cloud first
+    // froze the button on a weak signal and never opened the form when the
+    // sync failed. A job saved without signal waits in the queue and goes up
+    // when service returns, like every other change.
+    openJobDialog();
+    void syncFromCloud().catch(() => setSyncStatus(navigator.onLine ? "error" : "pending"));
   }
 
   function closeJobDialog() {
@@ -7231,7 +7300,8 @@
   });
 
   window.addEventListener("online", () => {
-    flushOpenJobAutosave?.();
+    // Typed work first (an untouched page is left alone; see workOrderTyped).
+    if (workOrderTyped) flushOpenJobAutosave?.();
     void syncFromCloud()
       .then(() => {
         if (selectedJobId) renderJob();
@@ -7247,22 +7317,166 @@
     window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
   }
 
+  // ------------------------------------------------------- the screen he left
+  //
+  // iOS throws a backgrounded page away whenever it wants the memory: the
+  // camera for a receipt, a phone call, the phone locked in his pocket. A
+  // home-screen app then starts over at its first page, and even a Safari tab
+  // gets back only the job named in its address: never the open tab, how far
+  // down he was, or what he had half typed into a payment, a reminder, a
+  // time-sheet row or the New Job form. So the moment the app leaves the
+  // screen, typed work goes into the ledger and the screen itself is written
+  // down. The next open puts all of it back.
+  const SCREEN_STORAGE = "gold-mobile-mechanic-screen-v1";
+  // Back within a few hours means "I was in the middle of this". After that
+  // the home screen is the better place to start.
+  const SCREEN_KEEP_MS = 4 * 60 * 60 * 1000;
+  const WORK_ORDER_TABS = ["", "customer", "inspect", "document", "clock", "parts"];
+  const VEHICLE_TABS = ["owner", "estimates", "invoices", "history", "reminders"];
+
+  function leaveScreen() {
+    try {
+      flushOpenJobAutosave?.();
+    } catch {
+      // Storage full. His next save shows why; still try to note the screen.
+    }
+    if (jobDialog.open) {
+      clearTimeout(jobDraftAutosaveTimer);
+      saveJobDraft();
+    }
+    const screen = { at: Date.now(), y: Math.round(window.scrollY || 0) };
+    if (selectedJobId) {
+      screen.jobId = selectedJobId;
+      if (openTabs.has(selectedJobId)) screen.tab = openTabs.get(selectedJobId);
+      if (jobView.dataset.jobId === selectedJobId) {
+        rememberWorkOrder(selectedJobId);
+        screen.draft = workOrderDrafts.get(selectedJobId);
+      }
+      if (boardReturn) screen.boardY = boardReturn.y;
+    } else if (openClientId) {
+      screen.client = { id: openClientId, vehicle: openVehicleKey, tab: vehicleTab };
+    }
+    if (jobDialog.open) screen.wizardStep = Number(jobForm.dataset.step) || 1;
+    try {
+      localStorage.setItem(SCREEN_STORAGE, JSON.stringify(screen));
+    } catch {
+      // Storage full: the next open starts on the home screen, nothing worse.
+    }
+  }
+
+  function savedScreen() {
+    try {
+      const screen = JSON.parse(localStorage.getItem(SCREEN_STORAGE) || "null");
+      // Either way round: a phone's clock can be set back a little between
+      // leaving and coming back.
+      const age = Math.abs(Date.now() - Number(screen?.at));
+      return screen && typeof screen === "object" && age < SCREEN_KEEP_MS ? screen : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Only the shapes rememberWorkOrder writes. Anything else is dropped. */
+  function workOrderDraftFrom(saved) {
+    const text = (value) => (typeof value === "string" ? value : "");
+    const list = (value) => (Array.isArray(value) ? value : []);
+    const fields = {};
+    for (const key of WORK_ORDER_FIELD_IDS) {
+      if (typeof saved?.fields?.[key] === "string") fields[key] = saved.fields[key];
+    }
+    return {
+      fields,
+      panels: list(saved?.panels)
+        .filter((pair) => Array.isArray(pair) && typeof pair[0] === "string")
+        .map(([key, open]) => [key, open === true]),
+      edits: list(saved?.edits)
+        .filter((edit) => Array.isArray(edit) && edit.length === 3 && edit.every((part) => typeof part === "string")),
+      rows: list(saved?.rows)
+        .filter((row) => row && typeof row.draftId === "string")
+        .map((row) => ({ draftId: row.draftId, date: text(row.date), start: text(row.start), end: text(row.end) }))
+    };
+  }
+
+  /** Back where he left off, drawn from this phone's own copy: no waiting on signal. */
+  async function showLastScreen() {
+    const screen = savedScreen();
+    const fromAddress = /^#job\/(.+)$/.exec(window.location.hash);
+    const id = fromAddress ? decodeURIComponent(fromAddress[1]) : String(screen?.jobId || "");
+    if (id && findJob(id)) {
+      const same = screen?.jobId === id;
+      if (same && WORK_ORDER_TABS.includes(screen.tab)) openTabs.set(id, screen.tab);
+      if (same && screen.draft) workOrderDrafts.set(id, workOrderDraftFrom(screen.draft));
+      await openJob(id);
+      if (same && selectedJobId === id) {
+        if (boardReturn && Number.isFinite(screen.boardY)) boardReturn.y = screen.boardY;
+        window.scrollTo({ top: Math.max(0, Number(screen.y) || 0), behavior: "instant" });
+      }
+    } else {
+      if (screen && !screen.jobId && typeof screen.client?.id === "string") {
+        openClientId = screen.client.id;
+        openVehicleKey = typeof screen.client.vehicle === "string" ? screen.client.vehicle : "";
+        if (VEHICLE_TABS.includes(screen.client.tab)) vehicleTab = screen.client.tab;
+      }
+      renderBoard();
+      if (screen && !screen.jobId) window.scrollTo({ top: Math.max(0, Number(screen.y) || 0), behavior: "instant" });
+    }
+    const step = Number(screen?.wizardStep);
+    if (step >= 1 && step <= 3 && loadJobDraft()) {
+      openJobDialog();
+      showWizardStep(step);
+    }
+  }
+
+  /** New jobs from the cloud, drawn without losing his place or his typing. */
+  function redrawBoardInPlace() {
+    const active = document.activeElement;
+    const id = active && boardView.contains(active) ? active.id : "";
+    let caret = null;
+    try {
+      if (id && typeof active.selectionStart === "number") caret = [active.selectionStart, active.selectionEnd];
+    } catch {
+      // Inputs without a caret (a button, a date) have nothing to put back.
+    }
+    renderBoard();
+    const next = id ? $(id) : null;
+    if (next && next !== active) {
+      next.focus({ preventScroll: true });
+      if (caret) next.setSelectionRange?.(...caret);
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") leaveScreen();
+  });
+  window.addEventListener("pagehide", leaveScreen);
+  // The app puts the scroll back itself; the browser doing it too, on a page
+  // that draws after it loads, is a jump.
+  if (window.history && "scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+
   async function initialize() {
     saveState();
     // The shop's sign-in card, only when its server is locked and this phone
     // has never signed in (or signed out).
     if (window.GMMAuth?.signInOnOpen) await window.GMMAuth.signInOnOpen().catch(() => false);
+    // Draw the screen he left from this phone's copy first. Waiting on the
+    // cloud put an empty job list in front of him for as long as a weak
+    // signal took, then threw him into the job when it finally answered.
+    await showLastScreen();
+    let changed = false;
     try {
-      await syncFromCloud();
+      changed = await syncFromCloud();
     } catch (error) {
       setSyncStatus("error");
       notify(error instanceof Error ? error.message : "Cloud sync could not connect.", true);
     }
-    const initialMatch = /^#job\/(.+)$/.exec(window.location.hash);
-    if (initialMatch && findJob(decodeURIComponent(initialMatch[1]))) {
-      await openJob(decodeURIComponent(initialMatch[1]));
-    } else {
-      renderBoard();
+    firstSyncDone = true;
+    const fromAddress = /^#job\/(.+)$/.exec(window.location.hash);
+    if (!selectedJobId && fromAddress && findJob(decodeURIComponent(fromAddress[1]))) {
+      // A job named in the address that only the cloud had: a new phone, a link.
+      await openJob(decodeURIComponent(fromAddress[1]));
+    } else if (!selectedJobId && (changed || !state.jobs.length)) {
+      // New jobs from the cloud, or the "getting your jobs" note to replace.
+      redrawBoardInPlace();
     }
   }
 

@@ -22,6 +22,25 @@
 html {
   min-height: 100%;
   background: var(--ink);
+  /* Turning the phone sideways never blows the text up. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* Two quick taps on a + stepper add two, they never zoom the page.
+     Pinch zoom still works. */
+  touch-action: manipulation;
+}
+
+/* Repeated on the controls themselves: a scrolling sheet starts its own
+   touch area, and html's rule does not reach inside it. */
+button,
+a,
+input,
+select,
+textarea,
+label,
+summary,
+dialog {
+  touch-action: manipulation;
 }
 
 body {
@@ -75,9 +94,10 @@ button {
   justify-content: space-between;
   padding: max(12px, env(safe-area-inset-top)) clamp(18px, 4vw, 52px) 12px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(10, 12, 14, 0.95);
+  /* Solid, not 95% with a blur behind it: the blur showed nothing through
+     that much colour, and the phone redrew it on every frame of a scroll. */
+  background: rgb(10, 12, 14);
   color: var(--white);
-  backdrop-filter: blur(18px);
 }
 
 .brand {

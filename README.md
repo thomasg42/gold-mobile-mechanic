@@ -384,20 +384,29 @@ replaces the AI's own lines and keeps every line typed by hand).
   app origin only, and the shared assistant rate limit (40 per 5 minutes).
 - **What comes back, per job:** a title, AI-estimated flat-rate hours, the
   parts, and the consumables people forget (sealant, gaskets, fluids, one-time
-  hardware). Hours outside (0, 40] are dropped, never shown.
-- **What lands on the phone:** one labor line per job at the job's rate, a part
-  line per part and consumable at **$0**, the names on the materials checklist,
-  and a panel with total hours and labor dollars.
+  hardware), each part with a rough retail price range (since 2026-12-23).
+  Hours outside (0, 40] are dropped, never shown; a price that is negative,
+  unreadable or over $5,000 comes back as $0; extra fields never pass.
+- **What lands on the phone (v44):** one labor line per job at book hours plus
+  the shop's labor % (gear) times the job's rate, and a part line per part and
+  consumable at the high side of the AI's range plus the shop's parts markup
+  (gear). No range came back: $0, for him to price. Hours and part costs step
+  up and down; what the shop makes shows to the owner only.
 - **It is an AI estimate, never book time.** Every AI line is tagged
   "AI estimate — verify"; the estimate will not send until every line is
   priced; sending with AI lines asks "Did you check them?" first. The model
-  never prices anything (the same "pricing is not yours" rule as Anya).
+  never prices labor or totals: labor money is always the app's math from his
+  own rate and percentages.
 - **No licensed labor guide feeds it.** The CHARM tables in the vault are
   internal-only and stay off a customer-facing app (Thomas's rule in
   `Cars/book-times/README.md`). They are used as an answer key instead:
   `tools/check-ai-hours.mjs` runs the estimator on eight E30 jobs and prints
-  the AI's miss against real book time. It makes 8 billed calls, so run it on
-  purpose; it reads the CSV from the vault and copies none of it here.
+  the AI's miss against real book time and whether its part prices look sane,
+  then three hostile cases (a prompt injection, vague work, cheap-price
+  pressure) that fail the run if the model is steered. It makes 11 billed
+  calls (about $0.30), so run it on purpose; it reads the CSV from the vault
+  and copies none of it here. `tests/ai-hostile-output.test.mjs` checks, for
+  free, that whatever the model returns stays text and never becomes money.
 
 ## Card payments (Stripe link)
 

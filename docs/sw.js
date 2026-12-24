@@ -1,4 +1,4 @@
-const CACHE = "gold-mobile-mechanic-v44-guided-job-flow";
+const CACHE = "gold-mobile-mechanic-v45-keyboard-clear";
 const APP_SHELL = [
   "./",
   "./index.html",

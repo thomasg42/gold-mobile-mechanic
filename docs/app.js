@@ -114,6 +114,12 @@
   // never touched can still tidy a field (a book-time line gains its
   // adjustment), and that alone must not count as his newer change.
   let workOrderTyped = false;
+  // He typed in the customer & vehicle boxes of the open work order. On a filed
+  // invoice that is the only thing an autosave may write (2026-12-24): reading
+  // an untouched editor back tidies fields (a plate goes upper case), and the
+  // cloud merge keeps `payments` from whichever copy is newer, so a save nobody
+  // asked for could drop a payment another phone recorded.
+  let detailsTyped = false;
   // The cloud has answered (or failed to) at least once since the app opened.
   let firstSyncDone = false;
   // Pending forms are private to this tab and work order. Never put a payment
@@ -971,7 +977,7 @@
     else if (job.status === "clocked_out") nextStep = "Clocked out — Finish invoice files the invoice.";
     else if (job.status === "draft") nextStep = "Not clocked in yet, so there's no billable time on it.";
     else if (job.status === "completed") nextStep = "Timer's closed — Create & share invoice files it.";
-    else if (job.status === "invoiced") nextStep = "Already filed. Unsubmit it first to change anything.";
+    else if (job.status === "invoiced") nextStep = "Already filed. Unsubmit it first to change the work or the money; the customer and vehicle can still be corrected as it is.";
 
     const draft = invoiceDraft(job);
 
@@ -3623,7 +3629,7 @@
           <span class="status-pill ${escapeHtml(job.status)}">${escapeHtml(STATUS_COPY[job.status])}</span>
           <span>Opened ${calendarDate(job.createdAt)}</span>
           <span>${money(job.laborRateCents)}/hour</span>
-          ${locked ? "" : `<button class="text-button" id="editDetailsShortcut" type="button">Edit details</button>`}
+          <button class="text-button" id="editDetailsShortcut" type="button">Edit details</button>
         </div>
       </div>
       <div class="wo-tabs" id="workOrderTabs">
@@ -3635,7 +3641,7 @@
                 <h2>Customer &amp; vehicle</h2>
                 <p>Every line here can be corrected — name, caller's number, email, vehicle, or plate.</p>
               </div>
-              ${locked ? "" : `<div class="card-cta"><button class="button button-quiet" type="button" data-edit-toggle="jobDetailsCard">Edit</button></div>`}
+              <div class="card-cta"><button class="button button-quiet" type="button" data-edit-toggle="jobDetailsCard">Edit</button></div>
             </div>
             <div class="edit-read">
               <div class="detail-readout">
@@ -3648,8 +3654,7 @@
                 <div class="readout-row"><span class="detail-label">Hourly rate</span><strong>${money(job.laborRateCents)}</strong></div>
               </div>
             </div>
-            ${locked ? "" : `
-              <div class="edit-form" id="jobDetailsFields">
+            <div class="edit-form" id="jobDetailsFields">
                 <div class="form-grid">
                   <label class="field field-wide">
                     <span>${requiredStar("Customer name")}</span>
@@ -3684,11 +3689,12 @@
                   ${extra("vehicleExtrasFields", job)}
                 </div>
                 <p class="time-edit-note">The hourly rate lives with the labor total in the Job timer card above, so there is only ever one of it.</p>
+                ${locked ? `<p class="time-edit-note">Fixing these keeps the invoice filed, with the same total. A new name or phone number gives this customer a new portal link: send them the one on the Invoice tab.</p>` : ""}
                 <div class="save-row">
                   <button class="button button-quiet" id="saveDetailsButton" type="button">Save details</button>
                 </div>
                 <p class="time-edit-note">Tap away or scroll and it auto-saves.</p>
-              </div>`}
+              </div>
           </article>
           ${vehicleHistoryMarkup(job)}
           ${tabNext(job, "customer")}
@@ -3885,7 +3891,7 @@
           <p class="eyebrow">Bottom of work order</p>
           <h3>${job.status === "invoiced" ? "Invoice can be sent." : job.status === "completed" ? "Job clock is closed." : "Finished with the vehicle?"}</h3>
           <p>${job.status === "invoiced"
-            ? "The invoice is filed and the customer can open it on their link. Need to change something? Unsubmit it — the job reopens clocked out and every field unlocks, then Finish invoice files it again."
+            ? "The invoice is filed and the customer can open it on their link. A wrong name, number or vehicle can be fixed on the Customer & vehicle tab without touching the bill. To change the work or the money, Unsubmit it — the job reopens clocked out and every field unlocks, then Finish invoice files it again."
             : job.status === "draft"
               ? "No time clocked yet. Finish invoice still works: it checks every box and tells you exactly what is missing."
               : "Finish invoice closes the timer and files the invoice so you can get paid. Clocking out for the day doesn't affect it — come back, clock in again, and hit Finish invoice when the job is actually done."}</p>
@@ -3902,6 +3908,9 @@
     restoreWorkOrder(job.id);
     if (staleWorkOrder === job.id) staleWorkOrder = null;
     workOrderTyped = false;
+    // A redraw of the same job keeps what he typed in the boxes, so it keeps
+    // this too; another job starts clean.
+    if (!sameJob) detailsTyped = false;
     bindJobEvents(job);
     updateLiveTimer();
     if (restoreFocus) restoreFocus();
@@ -3939,8 +3948,9 @@
     },
     { passive: true }
   );
-  jobView.addEventListener("input", () => { workOrderTyped = true; });
-  jobView.addEventListener("change", () => { workOrderTyped = true; });
+  const inDetails = (event) => Boolean(event.target?.closest?.("#jobDetailsFields"));
+  jobView.addEventListener("input", (event) => { workOrderTyped = true; if (inDetails(event)) detailsTyped = true; });
+  jobView.addEventListener("change", (event) => { workOrderTyped = true; if (inDetails(event)) detailsTyped = true; });
   jobView.addEventListener("focusout", () => {
     if (typeof flushOpenJobAutosave !== "function") return;
     setTimeout(() => {
@@ -4328,10 +4338,23 @@
     }
 
     function flushJobAutosave() {
-      if (job.status === "invoiced") return false;
       // These boxes still show a copy the cloud has replaced; the redraw is on
       // its way. Saving them now would undo the newer copy.
       if (staleWorkOrder === job.id) return false;
+      // A filed invoice keeps the work and the money locked until Unsubmit, but
+      // a misspelled name or a number a digit short is fixed as it is (Thomas,
+      // 2026-12-24). Only the customer & vehicle boxes he typed in are saved;
+      // see detailsTyped for why an untouched page must never save here.
+      if (job.status === "invoiced") {
+        if (!detailsTyped) return false;
+        detailsTyped = false;
+        const changed = persistDetails();
+        if (changed) notifyAutoSaved();
+        return changed;
+      }
+      // The boxes are read and saved below, so what he typed is in; filing the
+      // invoice next must not carry a stale "typed" over to the filed page.
+      detailsTyped = false;
       // Every panel is asked, deliberately without `||`: short-circuiting meant
       // that editing the suggestions and the labor rate in one visit saved only
       // the suggestions, and the rate was silently thrown away on the next

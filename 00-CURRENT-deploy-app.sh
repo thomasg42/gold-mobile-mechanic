@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
 #
-# Ships v46 (2026-12-24) for Gold Mobile Mechanic:
-#   On a phone, each stepper on an estimate line (labor hours, a part's cost)
-#   takes the whole row. In half a row its box was about 20px wide at 390px:
-#   the hours were cut off, and a part's cost box slid under its own + button,
-#   so a tap on the cost added $5. Toasts ("Auto saved") no longer catch taps
-#   meant for the box underneath. Found by the browser test's first real runs
-#   on Thomas's Mac; that test now measures every box on a line, and its two
-#   older flows were fixed for the v44 screens. Step 5 reads each live file
-#   whole (serves), because `curl | grep -q` under pipefail false-failed the
-#   v45 wait.
-# The previous release script (v45, run 2026-12-23 22:55) is kept as
-# previous-2026-12-23-v45-deploy-app.sh.
+# Ships v47 (2026-12-24) for Gold Mobile Mechanic:
+#   A filed invoice keeps the work and the money locked until Unsubmit, but the
+#   Customer & vehicle card can now be edited on it: a misspelled name, a phone
+#   number a digit short, a plate or VIN typed wrong. Found on Thomas's phone
+#   check: after an invoice was submitted there was no way to edit the
+#   customer. Only boxes he typed in are saved on a filed invoice; an untouched
+#   page read back would tidy a field, and the cloud keeps payments from
+#   whichever copy is newer.
+# The previous release script (v46, run 2026-12-24 10:24) is kept as
+# previous-2026-12-24-v46-deploy-app.sh.
 #
 # Run from YOUR terminal (Claude Code has no wrangler or git push access).
 # ORDER: preflight -> tests -> Worker (only if its code changed) -> app.
@@ -67,9 +65,9 @@ done
 echo
 echo "==> 4/5  Ship the app to GitHub Pages"
 files=(
-  docs/job-flow.css docs/sw.js
-  tests/invoice-brand.test.mjs tests/phone-stays-put.test.mjs tests/tap-through.browser.mjs README.md
-  00-CURRENT-deploy-app.sh previous-2026-12-23-v45-deploy-app.sh
+  docs/app.js docs/sw.js
+  tests/invoice-reopen.test.mjs tests/invoice-brand.test.mjs tests/tap-through.browser.mjs README.md
+  00-CURRENT-deploy-app.sh previous-2026-12-24-v46-deploy-app.sh
 )
 git add -- "${files[@]}"
 git diff --cached --check
@@ -78,21 +76,21 @@ if git diff --cached --quiet; then
   echo "     nothing new to commit (already committed on an earlier run)"
 else
   git commit -q -F - <<'MSG'
-Steppers get the whole row on a phone; toasts never catch a tap (v46)
+Customer and vehicle stay correctable on a filed invoice (v47)
 
-On a phone, the labor hours and part cost steppers on an estimate line sat
-in half a row, which left the box about 20px wide at 390px: the hours were
-cut off, and a part's cost box slid under its own + button, so tapping the
-cost added $5 instead of opening the box. Each stepper now takes the whole
-row below 720px, with slimmer padding inside the box. The "Auto saved" toast
-(3.6 s after every save) no longer catches taps meant for the box under it.
+After an invoice was filed, the Customer & vehicle card lost its Edit button,
+so a misspelled name or a phone number a digit short could only be fixed by
+unsubmitting the invoice, which pulls it from the customer's view. Found on
+Thomas's phone check. The card and the Edit details shortcut now work on a
+filed invoice; the work and the money stay locked until Unsubmit, and the
+filed bill is not touched.
 
-Found by the browser tap-through's first real runs (Chrome, phone layout).
-The estimate flow now measures every box on a line and checks that a tap on
-its middle lands on it; its estimate and clients flows were fixed for the
-v44 Estimate | Invoice switch and the client grouping. The CSS test guards
-both rules. The deploy wait reads each live file whole, because
-`curl | grep -q` under pipefail failed on a large file that was live.
+On a filed invoice an autosave writes only the customer and vehicle boxes he
+typed in. Reading an untouched page back tidies fields (a plate goes upper
+case), and the cloud merge keeps payments from whichever copy is newer, so a
+save nobody asked for could drop a payment another phone recorded. The new
+test in invoice-reopen.test.mjs caught 4/4 planted faults; the browser
+tap-through has a filed-invoice flow.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 MSG
@@ -112,8 +110,7 @@ serves() {
 }
 for attempt in $(seq 1 40); do
   if serves sw.js "$VERSION" \
-     && serves job-flow.css ".estimate-line-edit .line-cost" \
-     && serves job-flow.css "102px)); pointer-events: none"; then
+     && serves app.js "if (!detailsTyped) return false;"; then
     echo "LIVE: $PAGES_URL/ ($VERSION)"
     exit 0
   fi

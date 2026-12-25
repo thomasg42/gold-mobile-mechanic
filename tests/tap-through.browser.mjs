@@ -13,6 +13,8 @@
 // box sat under its own + button and the "Auto saved" toast caught taps (a
 // real phone bug, fixed in v46). The estimate flow now measures every box on
 // a line and what is on top of its middle. Run it with WIDTH=320 too.
+// v47 (Thomas's phone check, 2026-12-24): on a filed invoice the customer and
+// vehicle are corrected without Unsubmit, and the bill stays filed.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -204,6 +206,33 @@ flow("payments — terms and flags retain the amount, method, date, note and ope
   assert.equal((await record(1)).payments.length,3);
   assert.ok(await l("[data-payment-mark-paid]").isDisabled());
   for(let n=2;n>=0;n--){await tap(l("[data-payment-void]").first(),false);assert.equal(await l("[data-payment-void]").count(),n);}
+});
+
+flow("filed invoice — the customer and vehicle are fixed without Unsubmit; the bill stays filed",2,async({page,l,tap,record,writes,openTab})=>{
+  await openTab("customer");
+  assert.equal(await l('[data-edit-toggle="agreedWorkCard"]').count(),0,"the work stays locked");
+  await tap('[data-edit-toggle="jobDetailsCard"]',false);
+  const phone='[data-job-field="customerPhone"]';
+  await l(phone).waitFor();
+  // Every box in the editor is wide enough to read, and a tap on its middle lands on it.
+  const crowded=await page.evaluate(()=>[...document.querySelectorAll("#jobDetailsFields input:not([type=hidden])")].map(e=>{
+    e.scrollIntoView({block:"center",behavior:"instant"});
+    const r=e.getBoundingClientRect(), hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+    return r.width>=44&&hit===e ? null : [e.dataset.jobField,Math.round(r.width),hit&&(hit.getAttribute("aria-label")||hit.className||hit.tagName)];
+  }).filter(Boolean));
+  assert.deepEqual(crowded,[],"every box in the editor has room and nothing sits on top of it");
+  await tap(phone);
+  await l(phone).fill("406 555 0299");
+  await tap('[data-edit-toggle="jobDetailsCard"]',false);
+  await page.waitForFunction(()=>JSON.parse(localStorage["gold-mobile-mechanic-phone-v1"]).jobs.find(j=>j.id==="GMM-1002")?.customerPhone==="406 555 0299");
+  const saved=await record(2);
+  assert.equal(saved.status,"invoiced","the invoice stays filed");
+  assert.equal(saved.invoice.totalCents,20000,"with the same total");
+  for(let i=0;i<60&&!writes.some(w=>w.id==="GMM-1002"&&w.customerPhone==="406 555 0299");i++) await page.waitForTimeout(50);
+  const mine=writes.filter(w=>w.id==="GMM-1002");
+  assert.ok(mine.some(w=>w.customerPhone==="406 555 0299"),"the correction reaches the ledger");
+  assert.ok(mine.every(w=>w.status==="invoiced"),"and never unfiles the invoice");
+  assert.match(await l("#jobDetailsCard").innerText(),/406 555 0299/);
 });
 flow("reminders — toggle and remove every row without losing the new one",0,async({l,value,tap,record,openTab})=>{
   await openTab("document");

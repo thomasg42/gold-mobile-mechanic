@@ -12,6 +12,12 @@
  *    link for that one customer, built from the same name+phone hash the worker
  *    uses (sync-worker/index.ts customerKey). The email draft carries it too.
  *
+ * 3. THE CUSTOMER AND VEHICLE STAY CORRECTABLE (Thomas, 2026-12-24). A filed
+ *    invoice keeps the work and the money locked, but a misspelled name or a
+ *    number a digit short is fixed without Unsubmit. Only boxes he typed in
+ *    are saved: an untouched page read back would tidy a field, and the cloud
+ *    keeps `payments` from whichever copy is newer.
+ *
  * Needs `linkedom`; the test is skipped with a clear message when it is absent.
  */
 import { readFileSync } from "node:fs";
@@ -211,4 +217,72 @@ test("the prepared email carries the customer's own portal link", { skip: parseH
   const expectedId = expectedCustomerId("Jon Macray", "(406) 555-0101");
   assert.match(decodeURIComponent(mailto), new RegExp(`portal\\.html#customer/${expectedId}`));
   assert.doesNotMatch(decodeURIComponent(mailto), /find your name in the list/);
+});
+
+test("a filed invoice still lets the customer and vehicle be corrected, and nothing else unlocks", { skip: parseHTML ? false : "linkedom is not installed" }, async () => {
+  // Saved by an older phone with a lower-case plate. Reading the untouched
+  // editor back would tidy it to upper case, and that alone must never save a
+  // filed invoice: the cloud keeps `payments` from whichever copy is newer.
+  const seed = { ...structuredClone(INVOICED_JOB), vehiclePlate: "8b1234x" };
+  const store = new Map([["gmm-sync-token", "test-device.signature"], ["gold-mobile-mechanic-phone-v1", JSON.stringify({ version: 1, jobs: [seed] })]]);
+  const cloud = new Map([[seed.id, structuredClone(seed)]]);
+  const calls = [];
+
+  const { dom } = boot({ store, cloud, calls });
+  const doc = dom.document;
+  const state = () => JSON.parse(store.get("gold-mobile-mechanic-phone-v1")).jobs[0];
+  const puts = () => calls.filter((call) => call.method === "PUT").length;
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const toggle = () => doc.querySelector('[data-edit-toggle="jobDetailsCard"]');
+  const field = (name) => doc.querySelector(`[data-job-field="${name}"]`);
+  const type = (name, value) => {
+    field(name).value = value;
+    field(name).dispatchEvent(new dom.Event("input", { bubbles: true }));
+  };
+
+  // ---------------------------------- the customer & vehicle card has an Edit
+  await settle(() => toggle(), "the Customer & vehicle Edit button on a filed invoice");
+  assert.ok(doc.getElementById("editDetailsShortcut"), "the Edit details shortcut is there too");
+  // Everything that changes the bill stays behind Unsubmit.
+  assert.equal(doc.querySelector('[data-edit-toggle="agreedWorkCard"]'), null, "the agreed work stays locked");
+  assert.equal(doc.getElementById("agreedWorkInput"), null);
+  assert.ok(doc.querySelectorAll("[data-unsubmit-invoice]").length >= 2, "Unsubmit is still how the work or the money changes");
+
+  // ---------------- opening, leaving and closing an untouched editor saves nothing
+  toggle().dispatchEvent(new dom.Event("click"));
+  assert.ok(doc.getElementById("jobDetailsCard").classList.contains("is-editing"));
+  doc.getElementById("jobView").dispatchEvent(new dom.Event("focusout"));
+  await pause(30);
+  toggle().dispatchEvent(new dom.Event("click"));
+  await pause(120);
+  assert.equal(puts(), 0, "nothing went to the cloud");
+  assert.equal(state().vehiclePlate, "8b1234x", "an untouched filed invoice is not tidied");
+  assert.equal(state().updatedAt, seed.updatedAt, "or saved at all");
+
+  // ------------------------------------ Done saves what he typed on it
+  toggle().dispatchEvent(new dom.Event("click"));
+  type("customerName", "Jon McCrae");
+  type("customerPhone", "(406) 555-0199");
+  toggle().dispatchEvent(new dom.Event("click"));
+  await settle(() => state().customerName === "Jon McCrae", "the corrected name to save");
+  assert.equal(state().customerPhone, "(406) 555-0199");
+  assert.equal(state().vehiclePlate, "8B1234X", "a save he asked for tidies the plate with it");
+  assert.equal(state().status, "invoiced", "the invoice stays filed");
+  assert.deepEqual(state().invoice, seed.invoice, "with the bill exactly as filed");
+  await settle(() => cloud.get(seed.id)?.customerName === "Jon McCrae", "the correction to reach the cloud");
+  assert.equal(cloud.get(seed.id).status, "invoiced");
+  assert.deepEqual(cloud.get(seed.id).invoice, seed.invoice);
+
+  // ------------------------ the read view and the customer's own link follow it
+  await settle(() => doc.getElementById("jobDetailsCard").textContent.includes("Jon McCrae"), "the read view to re-render");
+  const expectedId = expectedCustomerId("Jon McCrae", "(406) 555-0199");
+  assert.match(doc.querySelector(".customer-link-url").textContent, new RegExp(`portal\\.html#customer/${expectedId}$`));
+
+  // -------------------------------------------- Save details works on it too
+  toggle().dispatchEvent(new dom.Event("click"));
+  type("customerEmail", "jon.mccrae@example.com");
+  doc.getElementById("saveDetailsButton").dispatchEvent(new dom.Event("click"));
+  await settle(() => state().customerEmail === "jon.mccrae@example.com", "the email to save");
+  assert.equal(state().agreedWork, seed.agreedWork, "the work is untouched");
+  assert.equal(doc.querySelector('[data-edit-toggle="agreedWorkCard"]'), null, "and still locked");
 });

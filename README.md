@@ -95,6 +95,13 @@ wiki, or a log.
    and unlocks every field. Billable time, intervals, and the clock ledger are
    untouched. Fix what's needed, clock back in if you owe more time, then hit
    Finish Project to file it again.
+10. Fix the customer or vehicle on a filed invoice without unsubmitting
+   (v47). The Customer & vehicle card and **Edit details** still work after
+   filing: name, phone, email, vehicle, plate, VIN. The work and the money
+   stay locked, and the filed bill is untouched. Only boxes he typed in are
+   saved there, because the cloud keeps `payments` from whichever copy is
+   newer and an untouched page read back would tidy a field. A new name or
+   phone gives the customer a new portal link (step 8).
 
 The app does not claim an email was sent before the phone's mail/share sheet
 confirms it. Fully automatic Gmail sending is a separate connected-backend

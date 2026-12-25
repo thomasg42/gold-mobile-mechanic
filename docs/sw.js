@@ -1,4 +1,4 @@
-const CACHE = "gold-mobile-mechanic-v46-stepper-room";
+const CACHE = "gold-mobile-mechanic-v47-filed-details";
 const APP_SHELL = [
   "./",
   "./index.html",
